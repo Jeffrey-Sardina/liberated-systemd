@@ -28,8 +28,8 @@ else
         project_minor_version = '0'
 endif
 
-libsystemd_version = '0.45.0'
-libudev_version = '1.7.15'
+libsystemd_version = '0.46.0'
+libudev_version = '1.7.16'
 
 conf = configuration_data()
 conf.set_quoted('PROJECT_URL', 'https://systemd.io/')
@@ -703,10 +703,6 @@ endif
 
 cpp = ' '.join(cc.cmd_array() + get_option('c_args')) + ' -E'
 
-# new in GCC 10
-have = cc.has_argument('-Wzero-length-bounds')
-conf.set10('HAVE_WARNING_ZERO_LENGTH_BOUNDS', have)
-
 # new in GCC 15
 have = cc.has_argument('-Wzero-as-null-pointer-constant')
 conf.set10('HAVE_WARNING_ZERO_AS_NULL_POINTER_CONSTANT', have)
@@ -787,18 +783,11 @@ ln_s = ln.full_path() + ' -frsT -- "${DESTDIR:-}@0@" "${DESTDIR:-}@1@"'
 # If -Dxxx-path option is found, use that. Otherwise, use the default from the
 # middle column; a full path is used directly, a relative path is converted to
 # /usr/bin/foo or /usr/sbin/foo, depending on whether split-bin is enabled.
-progs = [['quotaon',     'quotaon'                           ],
-         ['quotacheck',  'quotacheck'                        ],
-         ['kmod',        '/usr/bin/kmod'                     ],
-         ['kexec',       'kexec'                             ],
-         ['sulogin',     'sulogin'                           ],
+progs = [['sulogin',     'sulogin'                           ],
          ['swapon',      'swapon'                            ],
          ['swapoff',     'swapoff'                           ],
-         ['agetty',      'agetty'                            ],
          ['mount',       '/usr/bin/mount',                   'MOUNT_PATH'],
          ['umount',      '/usr/bin/umount',                  'UMOUNT_PATH'],
-         ['loadkeys',    '/usr/bin/loadkeys',                'KBD_LOADKEYS'],
-         ['setfont',     '/usr/bin/setfont',                 'KBD_SETFONT'],
          ['nologin',     'nologin'                           ],
          ['sftp-server', '/usr/libexec/openssh/sftp-server', 'SFTP_SERVER'],
         ]
@@ -1795,6 +1784,9 @@ conf.set10('ENABLE_VMSPAWN', feature.allowed())
 
 feature = get_option('nspawn')
 conf.set10('ENABLE_NSPAWN', feature.allowed())
+
+feature = get_option('ptybroker').disable_auto_if(conf.get('BUILD_MODE_DEVELOPER') == 0)
+conf.set10('ENABLE_PTYBROKER', feature.allowed())
 
 conf.set10('DEFAULT_MOUNTFSD_TRUSTED_DIRECTORIES', get_option('default-mountfsd-trusted-directories'))
 
@@ -3074,8 +3066,8 @@ endif
 if install_tests
         install_subdir('mkosi',
                        install_dir : testsdir,
-                       exclude_files : ['mkosi.local.conf', 'mkosi.key', 'mkosi.crt'],
-                       exclude_directories : ['mkosi.local', 'mkosi.tools'])
+                       exclude_files : ['mkosi.local.conf', 'mkosi.key', 'mkosi.crt', 'mkosi.tools.manifest'],
+                       exclude_directories : ['mkosi.local', 'mkosi.packages', 'mkosi.tools'])
 endif
 
 ############################################################
@@ -3549,6 +3541,7 @@ foreach tuple : [
         ['oomd'],
         ['portabled'],
         ['pstore'],
+        ['ptybroker'],
         ['quotacheck'],
         ['randomseed'],
         ['repart'],

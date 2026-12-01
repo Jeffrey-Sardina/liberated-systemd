@@ -166,25 +166,6 @@ triple_timestamp* triple_timestamp_from_realtime(triple_timestamp *ts, usec_t u)
         return ts;
 }
 
-triple_timestamp* triple_timestamp_from_boottime(triple_timestamp *ts, usec_t u) {
-        usec_t nowb;
-
-        assert(ts);
-
-        if (u == USEC_INFINITY) {
-                ts->realtime = ts->monotonic = ts->boottime = u;
-                return ts;
-        }
-
-        nowb = now(CLOCK_BOOTTIME);
-
-        ts->boottime = u;
-        ts->monotonic = map_clock_usec_raw(u, nowb, now(CLOCK_MONOTONIC));
-        ts->realtime = map_clock_usec_raw(u, nowb, now(CLOCK_REALTIME));
-
-        return ts;
-}
-
 dual_timestamp* dual_timestamp_from_monotonic(dual_timestamp *ts, usec_t u) {
         assert(ts);
 
@@ -1246,7 +1227,7 @@ int parse_time(const char *t, usec_t *ret, usec_t default_unit) {
                 else
                         p = e;
 
-                s = extract_multiplier(p + strspn(p, WHITESPACE), &multiplier);
+                s = extract_multiplier(skip_leading_chars(p, WHITESPACE), &multiplier);
                 if (s == p && *s != '\0')
                         /* Don't allow '12.34.56', but accept '12.34 .56' or '12.34s.56' */
                         return -EINVAL;
@@ -1425,7 +1406,7 @@ int parse_nsec(const char *t, nsec_t *ret) {
                 else
                         p = e;
 
-                s = extract_nsec_multiplier(p + strspn(p, WHITESPACE), &multiplier);
+                s = extract_nsec_multiplier(skip_leading_chars(p, WHITESPACE), &multiplier);
                 if (s == p && *s != '\0')
                         /* Don't allow '12.34.56', but accept '12.34 .56' or '12.34s.56' */
                         return -EINVAL;

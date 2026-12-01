@@ -178,7 +178,7 @@ TEST(touch_file) {
 
         test_mtime = usec_sub_unsigned(now(CLOCK_REALTIME), USEC_PER_WEEK);
 
-        a = strjoina(arg_test_dir ?: "/dev/shm", "/touch-file-XXXXXX");
+        a = strjoina(arg_test_dir ?: "/tmp", "/touch-file-XXXXXX");
         ASSERT_OK(mkdtemp_malloc(a, &p));
 
         a = strjoina(p, "/regular");
@@ -228,10 +228,10 @@ TEST(touch_file) {
         if (geteuid() == 0) {
                 a = strjoina(p, "/bdev");
                 r = RET_NERRNO(mknod(a, 0775 | S_IFBLK, makedev(0, 0)));
-                if (r == -EPERM && detect_container() > 0) {
-                        log_notice("Running in unprivileged container? Skipping remaining tests in %s", __func__);
-                        return;
-                }
+                if (r == -EPERM && detect_container() > 0)
+                        return (void) log_notice("Running in unprivileged container? Skipping remaining tests in %s",
+                                                 __func__);
+
                 ASSERT_OK(r);
                 ASSERT_OK(touch_file(a, /* parents= */ false, test_mtime, test_uid, test_gid, 0640));
                 ASSERT_OK_ERRNO(lstat(a, &st));
@@ -859,9 +859,9 @@ TEST(xopenat_socket) {
         ASSERT_OK(fd);
 
         const char *sockpath = strjoina(t, "/test.sock");
-        union sockaddr_union sa = { .un.sun_family = AF_UNIX };
-        strncpy(sa.un.sun_path, sockpath, sizeof(sa.un.sun_path) - 1);
-        ASSERT_OK_ERRNO(bind(fd, &sa.sa, offsetof(struct sockaddr_un, sun_path) + strlen(sockpath) + 1));
+        union sockaddr_union sa;
+        socklen_t salen = ASSERT_OK(sockaddr_un_set_path(&sa.un, sockpath));
+        ASSERT_OK_ERRNO(bind(fd, &sa.sa, salen));
         fd = safe_close(fd);
 
         /* XO_SOCKET requires O_PATH. */

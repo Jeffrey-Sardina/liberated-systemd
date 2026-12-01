@@ -286,7 +286,7 @@ static int link_update_dns_server_one(Link *l, const char *str) {
                 return -EINVAL;
 
         /* By default, the port number is determined with the transaction feature level.
-         * See dns_transaction_port() and dns_server_port(). */
+         * See dns_server_transport_port() and dns_server_port(). */
         if (IN_SET(port, 53, 853))
                 port = 0;
 
@@ -1665,4 +1665,20 @@ int link_set_search_domains(Link *l, char * const *domains, ResolveConfigSource 
         }
 
         return 0;
+}
+
+void link_revert_settings(Link *l) {
+        assert(l);
+
+        link_flush_settings(l);
+        link_allocate_scopes(l);
+        link_add_rrs(l, /* force_remove= */ false);
+
+        (void) link_save_user(l);
+        (void) manager_write_resolv_conf(l->manager);
+        (void) manager_send_changed(l->manager, "DNS");
+        (void) manager_send_dns_configuration_changed(l->manager, l, /* reset= */ true);
+
+        manager_llmnr_maybe_stop(l->manager);
+        manager_mdns_maybe_stop(l->manager);
 }

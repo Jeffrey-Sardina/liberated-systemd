@@ -82,8 +82,7 @@ endif
 efi_conf = configuration_data()
 
 # import several configs from userspace
-foreach name : ['HAVE_WARNING_ZERO_LENGTH_BOUNDS',
-                'HAVE_WARNING_ZERO_AS_NULL_POINTER_CONSTANT']
+foreach name : ['HAVE_WARNING_ZERO_AS_NULL_POINTER_CONSTANT']
         efi_conf.set(name, conf.get(name))
 endforeach
 
@@ -348,6 +347,7 @@ systemd_boot_sources = files(
         'boot.c',
         'fwupdate.c',
         'line-edit.c',
+        'next-boot.c',
 )
 
 stub_sources = files(

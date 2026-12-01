@@ -69,6 +69,7 @@
 #include "pidref.h"
 #include "polkit-agent.h"
 #include "pretty-print.h"
+#include "proc-cmdline.h"
 #include "process-util.h"
 #include "ptybroker-client.h"
 #include "ptyfwd.h"
@@ -79,6 +80,7 @@
 #include "signal-util.h"
 #include "snapshot-util.h"
 #include "socket-util.h"
+#include "ssh-util.h"
 #include "stat-util.h"
 #include "stdio-util.h"
 #include "string-table.h"
@@ -190,7 +192,7 @@ static ExtraDriveContext arg_extra_drives = {};
 static BindVolumes arg_bind_volumes = {};
 static char *arg_background = NULL;
 static bool arg_pass_ssh_key = true;
-static char *arg_ssh_key_type = NULL;
+static OpenSSHKeyType arg_ssh_key_type = OPENSSH_KEY_TYPE_ED25519;
 static bool arg_discard_disk = true;
 static DiskType arg_image_disk_type = DISK_TYPE_VIRTIO_BLK;
 static struct ether_addr arg_network_provided_mac = {};
@@ -227,7 +229,6 @@ STATIC_DESTRUCTOR_REGISTER(arg_kernel_cmdline_extra, strv_freep);
 STATIC_DESTRUCTOR_REGISTER(arg_extra_drives, extra_drive_context_done);
 STATIC_DESTRUCTOR_REGISTER(arg_bind_volumes, bind_volumes_done);
 STATIC_DESTRUCTOR_REGISTER(arg_background, freep);
-STATIC_DESTRUCTOR_REGISTER(arg_ssh_key_type, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_smbios11, strv_freep);
 STATIC_DESTRUCTOR_REGISTER(arg_tpm_state_path, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_efi_nvram_template, freep);
@@ -241,7 +242,7 @@ COMMAND(
         "systemd-vmspawn\0",
         "Spawn a command or OS in a virtual machine.",
         .argspec = "[ARGUMENTS…]\0",
-        .man_pages = "systemd-vmspawn(1)\0",
+        .man_page = "systemd-vmspawn(1)",
         .pager_flags = &arg_pager_flags,
         .flags = COMMAND_EXPERIMENTAL,
 );
@@ -872,16 +873,13 @@ static int parse_argv(int argc, char *argv[]) {
 
                 OPTION_LONG("ssh-key-type", "TYPE", "Choose what type of SSH key to pass"):
                         if (isempty(opts.arg)) {
-                                arg_ssh_key_type = mfree(arg_ssh_key_type);
+                                arg_ssh_key_type = OPENSSH_KEY_TYPE_ED25519;
                                 break;
                         }
 
-                        if (!string_is_safe(opts.arg, STRING_ALLOW_GLOBS))
+                        arg_ssh_key_type = openssh_key_keygen_type_from_string(opts.arg);
+                        if (arg_ssh_key_type < 0)
                                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Invalid value for --ssh-key-type=: %s", opts.arg);
-
-                        r = free_and_strdup_warn(&arg_ssh_key_type, opts.arg);
-                        if (r < 0)
-                                return r;
                         break;
 
                 OPTION_GROUP("Input/Output"): {}
@@ -1935,6 +1933,21 @@ static int bind_user_setup(
         return 0;
 }
 
+static int kernel_cmdline_extra_has_key(const char *key) {
+        assert(key);
+
+        /* Checks whether the extra kernel command line contains the given key, with or without a value. Note
+         * that a single entry might contain multiple words, hence parse the joined command line, just like
+         * the kernel will see it. */
+
+        _cleanup_free_ char *cmdline = strv_join(arg_kernel_cmdline_extra, " ");
+        if (!cmdline)
+                return -ENOMEM;
+
+        _cleanup_free_ char *value = NULL;
+        return cmdline_get_key(cmdline, key, PROC_CMDLINE_VALUE_OPTIONAL, &value);
+}
+
 static int kernel_cmdline_maybe_append_root(void) {
         int r;
 
@@ -2056,52 +2069,6 @@ static int merge_initrds(char **ret) {
                 return log_error_errno(r, "Failed to merge initrds into %s: %m", merged_initrd);
 
         *ret = TAKE_PTR(merged_initrd);
-        return 0;
-}
-
-static int generate_ssh_keypair(const char *key_path, const char *key_type) {
-        _cleanup_free_ char *ssh_keygen = NULL;
-        _cleanup_strv_free_ char **cmdline = NULL;
-        int r;
-
-        assert(key_path);
-
-        r = find_executable("ssh-keygen", &ssh_keygen);
-        if (r < 0)
-                return log_error_errno(r, "Failed to find ssh-keygen: %m");
-
-        cmdline = strv_new(ssh_keygen, "-f", key_path, /* don't encrypt the key */ "-N", "");
-        if (!cmdline)
-                return log_oom();
-
-        if (key_type) {
-                r = strv_extend_many(&cmdline, "-t", key_type);
-                if (r < 0)
-                        return log_oom();
-        }
-
-        if (DEBUG_LOGGING) {
-                _cleanup_free_ char *joined = quote_command_line(cmdline, SHELL_ESCAPE_EMPTY);
-                if (!joined)
-                        return log_oom();
-
-                log_debug("Executing: %s", joined);
-        }
-
-        r = pidref_safe_fork_full(
-                        ssh_keygen,
-                        (int[]) { -EBADF, -EBADF, STDERR_FILENO },
-                        /* except_fds= */ NULL, /* n_except_fds= */ 0,
-                        FORK_WAIT|FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_RLIMIT_NOFILE_SAFE|FORK_REARRANGE_STDIO|FORK_REOPEN_LOG,
-                        /* ret= */ NULL);
-        if (r < 0)
-                return r;
-        if (r == 0) {
-                execv(ssh_keygen, cmdline);
-                log_error_errno(errno, "Failed to execve %s: %m", ssh_keygen);
-                _exit(EXIT_FAILURE);
-        }
-
         return 0;
 }
 
@@ -3315,7 +3282,8 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
 
         case CONSOLE_READ_ONLY:
                 if (arg_console_mode == CONSOLE_READ_ONLY)
-                        ptyfwd_flags |= PTY_FORWARD_READ_ONLY;
+                        /* Nothing can answer terminal queries in read-only mode, hence do so ourselves */
+                        ptyfwd_flags |= PTY_FORWARD_READ_ONLY|PTY_FORWARD_ANSWER_QUERIES;
 
                 _fallthrough_;
 
@@ -3614,29 +3582,54 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
          * to avoid stat()'ing each drive twice. */
 
         if (!IN_SET(arg_console_mode, CONSOLE_GUI, CONSOLE_HEADLESS)) {
-                r = strv_prepend(&arg_kernel_cmdline_extra,
-                                 arg_console_transport == CONSOLE_TRANSPORT_SERIAL ?
-                                 "console=" QEMU_SERIAL_CONSOLE_NAME : "console=hvc0");
-                if (r < 0)
-                        return log_oom();
+                const char *tty = arg_console_transport == CONSOLE_TRANSPORT_SERIAL ? QEMU_SERIAL_CONSOLE_NAME : "hvc0";
 
                 /* Propagate the host's $TERM into the VM via the kernel command line. TERM= is
                  * picked up by PID 1 and inherited by services on /dev/console, and
-                 * systemd.tty.term.hvc0= is used by services directly attached to /dev/hvc0 (such
-                 * as serial-getty). While systemd can auto-detect the terminal type via DCS
+                 * systemd.tty.term.<tty>= is used by services directly attached to the console tty
+                 * (such as serial-getty). While systemd can auto-detect the terminal type via DCS
                  * XTGETTCAP, not all terminal emulators implement this, so let's always propagate
-                 * $TERM if we have it. */
-                const char *term = getenv("TERM");
-                if (term_env_valid(term)) {
-                        FOREACH_STRING(tty_key, "systemd.tty.term.hvc0", "TERM") {
-                                _cleanup_free_ char *p = strjoin(tty_key, "=", term);
+                 * $TERM if we have it. If we are not connected to a capable terminal (for example,
+                 * because we are invoked as a service with output going to the journal), pass
+                 * TERM=dumb, just like nspawn does. Except in broker mode: there real terminals
+                 * attach later via ptybrokerd, hence let the guest auto-detect in that case. Don't
+                 * propagate any key the user explicitly configured on the kernel command line. */
+                _cleanup_free_ char *tty_term_key = strjoin("systemd.tty.term.", tty);
+                if (!tty_term_key)
+                        return log_oom();
+
+                const char *term;
+                if (!terminal_is_dumb())
+                        term = getenv("TERM");
+                else if (IN_SET(arg_console_mode, CONSOLE_BROKER, CONSOLE_BROKER_LOG))
+                        term = NULL;
+                else
+                        term = "dumb";
+
+                if (term_env_valid(term))
+                        FOREACH_STRING(key, tty_term_key, "TERM") {
+                                r = kernel_cmdline_extra_has_key(key);
+                                if (r < 0)
+                                        return log_error_errno(r, "Failed to parse extra kernel command line: %m");
+                                if (r > 0) {
+                                        log_debug("%s= explicitly configured on kernel command line, not propagating $TERM.", key);
+                                        continue;
+                                }
+
+                                _cleanup_free_ char *p = strjoin(key, "=", term);
                                 if (!p)
                                         return log_oom();
 
                                 if (strv_consume_prepend(&arg_kernel_cmdline_extra, TAKE_PTR(p)) < 0)
                                         return log_oom();
                         }
-                }
+
+                _cleanup_free_ char *console = strjoin("console=", tty);
+                if (!console)
+                        return log_oom();
+
+                if (strv_consume_prepend(&arg_kernel_cmdline_extra, TAKE_PTR(console)) < 0)
+                        return log_oom();
         }
 
         _cleanup_free_ char *fstab_extra = NULL, *fstab_extra_initrd = NULL;
@@ -3854,7 +3847,7 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
 
         if (arg_pass_ssh_key) {
                 _cleanup_free_ char *privkey_path = NULL, *pubkey_path = NULL;
-                const char *key_type = arg_ssh_key_type ?: "ed25519";
+                const char *key_type = openssh_key_keygen_type_to_string(arg_ssh_key_type);
 
                 privkey_path = path_join(runtime_dir, key_type);
                 if (!privkey_path)
@@ -3864,9 +3857,9 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
                 if (!pubkey_path)
                         return log_oom();
 
-                r = generate_ssh_keypair(privkey_path, key_type);
+                r = openssh_key_generate(privkey_path, arg_ssh_key_type);
                 if (r < 0)
-                        return r;
+                        return log_error_errno(r, "Failed to generate SSH keypair at %s: %m", privkey_path);
 
                 ssh_private_key_path = TAKE_PTR(privkey_path);
                 ssh_public_key_path = TAKE_PTR(pubkey_path);

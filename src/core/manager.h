@@ -359,6 +359,11 @@ typedef struct Manager {
         sd_bus_message *pending_reload_message_dbus;
         sd_varlink *pending_reload_message_vl;
 
+        /* This is used during reexecution: we keep the request around so preparation failures before
+         * execve() can be reported. Successful reexecution is still reported by disconnecting. */
+        sd_bus_message *pending_reexecute_message_dbus;
+        sd_varlink *pending_reexecute_message_vl;
+
         Hashmap *watch_bus;  /* D-Bus names => Unit object n:1 */
 
         uint32_t current_job_id;
@@ -563,6 +568,14 @@ typedef struct Manager {
 static inline usec_t manager_default_timeout_abort_usec(Manager *m) {
         assert(m);
         return m->defaults.timeout_abort_set ? m->defaults.timeout_abort_usec : m->defaults.timeout_stop_usec;
+}
+
+/* Whether a new reload or reexecute request can be accepted. */
+static inline bool manager_can_reload(Manager *m) {
+        assert(m);
+        return m->objective == MANAGER_OK &&
+               !m->pending_reload_message_dbus && !m->pending_reload_message_vl &&
+               !m->pending_reexecute_message_dbus && !m->pending_reexecute_message_vl;
 }
 
 #define MANAGER_IS_SYSTEM(m) ((m)->runtime_scope == RUNTIME_SCOPE_SYSTEM)

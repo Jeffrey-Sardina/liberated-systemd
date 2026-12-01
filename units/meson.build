@@ -126,7 +126,7 @@ units = [
         },
         { 'file' : 'kexec.target' },
         {
-          'file' : 'kmod-static-nodes.service.in',
+          'file' : 'kmod-static-nodes.service',
           'conditions' : ['HAVE_KMOD', 'ENABLE_TMPFILES'],
           'symlinks' : ['sysinit.target.wants/'],
         },
@@ -180,11 +180,11 @@ units = [
           'conditions' : ['ENABLE_BINFMT'],
         },
         {
-          'file' : 'quotaon@.service.in',
+          'file' : 'quotaon@.service',
           'conditions' : ['ENABLE_QUOTACHECK'],
         },
         {
-          'file' : 'quotaon-root.service.in',
+          'file' : 'quotaon-root.service',
           'conditions' : ['ENABLE_QUOTACHECK'],
         },
         {
@@ -476,6 +476,10 @@ units = [
         },
         {
           'file' : 'systemd-imds-import.service.in',
+          'conditions' : ['ENABLE_IMDS'],
+        },
+        {
+          'file' : 'systemd-imds-import-initrd.service.in',
           'conditions' : ['ENABLE_IMDS'],
         },
         {
@@ -816,8 +820,14 @@ units = [
           'file' : 'systemd-pstore.service.in',
           'conditions' : ['ENABLE_PSTORE'],
         },
-        { 'file' : 'systemd-ptybrokerd.service.in' },
-        { 'file' : 'systemd-ptybrokerd.socket' },
+        {
+          'file' : 'systemd-ptybrokerd.service.in',
+          'conditions' : ['ENABLE_PTYBROKER'],
+        },
+        {
+          'file' : 'systemd-ptybrokerd.socket',
+          'conditions' : ['ENABLE_PTYBROKER'],
+        },
         {
           'file' : 'systemd-quotacheck@.service.in',
           'conditions' : ['ENABLE_QUOTACHECK'],
@@ -901,6 +911,14 @@ units = [
         },
         {
           'file' : 'systemd-report-netstat@.service.in',
+          'conditions' : ['ENABLE_REPORT'],
+        },
+        {
+          'file' : 'systemd-report-power-source.socket',
+          'conditions' : ['ENABLE_REPORT'],
+        },
+        {
+          'file' : 'systemd-report-power-source@.service.in',
           'conditions' : ['ENABLE_REPORT'],
         },
         {
