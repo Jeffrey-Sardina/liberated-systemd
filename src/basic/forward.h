@@ -42,7 +42,9 @@ struct io_uring_sqe;
 struct iovec;
 struct mount_attr;
 struct msghdr;
+struct open_how;
 struct passwd;
+struct pidfd_info;
 struct pollfd;
 struct rlimit;
 struct sgrp;
@@ -117,6 +119,7 @@ typedef enum UnitNameMangle UnitNameMangle;
 typedef enum UnitType UnitType;
 typedef enum WaitFlags WaitFlags;
 typedef enum XOpenFlags XOpenFlags;
+typedef enum XSocketFlags XSocketFlags;
 
 typedef struct Fiber Fiber;
 typedef struct FiberOps FiberOps;
@@ -141,6 +144,7 @@ typedef struct PidRef PidRef;
 typedef struct Prioq Prioq;
 typedef struct RateLimit RateLimit;
 typedef struct SocketAddress SocketAddress;
+typedef struct UIDRange UIDRange;
 
 /* Constants */
 

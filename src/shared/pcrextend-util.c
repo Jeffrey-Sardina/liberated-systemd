@@ -374,6 +374,7 @@ int pcrextend_verity_word(
                 if (r < 0)
                         return r;
 
+                size_t len = 0;
                 FOREACH_ARRAY(i, signers, n_signers) {
                         _cleanup_free_ char *serial = hexmem(i->serial.iov_base, i->serial.iov_len);
                         if (!serial)
@@ -383,7 +384,7 @@ int pcrextend_verity_word(
                         if (base64mem(i->issuer.iov_base, i->issuer.iov_len, &issuer) < 0)
                                 return log_oom();
 
-                        if (strextendf_with_separator(&sigs, ",", "%s/%s", serial, issuer) < 0)
+                        if (strextendf_full(&sigs, &len, ",", "%s/%s", serial, issuer) < 0)
                                 return log_oom();
                 }
         }
@@ -397,11 +398,14 @@ int pcrextend_verity_word(
 }
 
 int pcrextend_verity_now(
+                const char *nvpcr,
                 const char *name,
                 const struct iovec *root_hash,
                 const struct iovec *root_hash_sig) {
 
         int r;
+
+        assert(nvpcr);
 
         _cleanup_free_ char *word = NULL;
         r = pcrextend_verity_word(
@@ -412,7 +416,7 @@ int pcrextend_verity_now(
         if (r < 0)
                 return r;
 
-        return pcrextend_nvpcr_now("verity", word, "dm_verity");
+        return pcrextend_nvpcr_now(nvpcr, word, "dm_verity");
 }
 
 #define IMDS_USERDATA_TRUNCATED_MAX 256U

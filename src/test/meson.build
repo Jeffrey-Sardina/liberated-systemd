@@ -64,6 +64,7 @@ simple_tests += files(
         'test-argv-util.c',
         'test-arphrd-util.c',
         'test-ask-password-agent.c',
+        'test-async-pool.c',
         'test-audit-util.c',
         'test-barrier.c',
         'test-binfmt-util.c',
@@ -71,7 +72,6 @@ simple_tests += files(
         'test-bitmap.c',
         'test-blockdev-util.c',
         'test-bmp.c',
-        'test-bootspec.c',
         'test-build-path.c',
         'test-bus-unit-util.c',
         'test-bus-util.c',
@@ -80,8 +80,8 @@ simple_tests += files(
         'test-capability-util.c',
         'test-cgroup-setup.c',
         'test-cgroup-util.c',
-        'test-chase.c',
         'test-chid.c',
+        'test-clean-ipc.c',
         'test-clock.c',
         'test-color-util.c',
         'test-compare-operator.c',
@@ -119,6 +119,7 @@ simple_tests += files(
         'test-fileio.c',
         'test-firewall-util.c',
         'test-firstboot-util.c',
+        'test-fork-notify.c',
         'test-format-table.c',
         'test-format-util.c',
         'test-fs-util.c',
@@ -191,7 +192,6 @@ simple_tests += files(
         'test-pidfd-util.c',
         'test-pidref.c',
         'test-plymouth-util.c',
-        'test-pressure.c',
         'test-pretty-print.c',
         'test-printf.c',
         'test-prioq.c',
@@ -296,6 +296,10 @@ executables += [
                 'type' : 'manual',
         },
         test_template + {
+                'sources' : files('test-chase.c'),
+                'timeout' : 120,
+        },
+        test_template + {
                 'sources' : files('test-cli-c.c'),
                 'type' : 'manual',
         },
@@ -344,17 +348,17 @@ executables += [
                 ],
         },
         test_template + {
-                'sources' : files('test-cryptsetup-util.c'),
-                'dependencies' : libcryptsetup_cflags,
+                'sources' : files('test-crypto-util.c'),
+                'dependencies' : libopenssl_cflags,
+                'conditions' : ['HAVE_OPENSSL'],
         },
         test_template + {
                 'sources' : files('test-cryptsetup-fido2.c'),
                 'dependencies' : libfido2_cflags,
         },
         test_template + {
-                'sources' : files('test-crypto-util.c'),
-                'dependencies' : libopenssl_cflags,
-                'conditions' : ['HAVE_OPENSSL'],
+                'sources' : files('test-cryptsetup-util.c'),
+                'dependencies' : libcryptsetup_cflags,
         },
         test_template + {
                 'sources' : files('test-dbus-name-holder.c'),
@@ -416,15 +420,8 @@ executables += [
                 'type' : 'manual',
         },
         test_template + {
-                'sources' : files(
-                        'test-fsprg.c',
-                        'fsprg.c',
-                        'gcrypt-util.c',
-                ),
-                'dependencies' : [
-                        libgcrypt_cflags,
-                        libopenssl_cflags,
-                ],
+                'sources' : files('test-fsprg.c'),
+                'dependencies' : libopenssl_cflags,
                 'conditions' : ['HAVE_OPENSSL'],
         },
         test_template + {
@@ -520,9 +517,21 @@ executables += [
                 'dependencies' : libopenssl_cflags,
         },
         test_template + {
+                'sources' : files('test-bootspec.c'),
+                'import' : ['test-pe-binary'],
+        },
+        test_template + {
+                'sources' : files('test-pkcs11-util.c'),
+                'dependencies' : libp11kit_cflags,
+        },
+        test_template + {
                 'sources' : files('test-pkcs7-util.c'),
                 'dependencies' : libopenssl_cflags,
                 'conditions' : ['HAVE_OPENSSL'],
+        },
+        test_template + {
+                'sources' : files('test-pressure.c'),
+                'timeout' : 180,
         },
         test_template + {
                 'sources' : files('test-shift-uid.c'),
@@ -572,12 +581,13 @@ executables += [
                 'type' : 'manual',
         },
         test_template + {
-                'sources' : files('test-time-util.c'),
-                'timeout' : 120,
+                'sources' : files('test-tar-util.c'),
+                'dependencies' : libarchive_cflags,
+                'conditions' : ['HAVE_LIBARCHIVE'],
         },
         test_template + {
-                'sources' : files('test-pkcs11-util.c'),
-                'dependencies' : libp11kit_cflags,
+                'sources' : files('test-time-util.c'),
+                'timeout' : 120,
         },
         test_template + {
                 'sources' : files('test-tpm2.c'),

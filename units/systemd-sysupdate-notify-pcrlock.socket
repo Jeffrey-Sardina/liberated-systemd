@@ -18,7 +18,9 @@ ConditionSecurity=measured-uki
 [Socket]
 ListenStream=/run/systemd/sysupdate/notify/io.systemd.PCRLock
 FileDescriptorName=varlink
+Symlinks=/run/varlink/registry/io.systemd.SysUpdate.Notify/io.systemd.PCRLock
 SocketMode=0644
+AcceptFileDescriptors=no
 Accept=yes
 MaxConnectionsPerSource=16
 XAttrEntryPoint=user.varlink=entrypoint

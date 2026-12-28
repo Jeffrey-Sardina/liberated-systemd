@@ -93,7 +93,7 @@ Documentation: man:coredump.conf(5)
 Subject: Създадена е нова сесия @SESSION_ID@ за потребителя @USER_ID@
 Defined-By: systemd
 Support: %SUPPORT_URL%
-Documentation: sd-login(3)
+Documentation: man:sd-login(3)
 
 За потребителя „@USER_ID@“ е създадена нова сесия @SESSION_ID@.
 
@@ -103,7 +103,7 @@ Documentation: sd-login(3)
 Subject: Сесия @SESSION_ID@ приключи
 Defined-By: systemd
 Support: %SUPPORT_URL%
-Documentation: sd-login(3)
+Documentation: man:sd-login(3)
 
 Сесия @SESSION_ID@ приключи работа.
 
@@ -111,7 +111,7 @@ Documentation: sd-login(3)
 Subject: Налично е ново работно място @SEAT_ID@
 Defined-By: systemd
 Support: %SUPPORT_URL%
-Documentation: sd-login(3)
+Documentation: man:sd-login(3)
 
 Новото работно място @SEAT_ID@ е настроено и готово за работа.
 
@@ -119,7 +119,7 @@ Documentation: sd-login(3)
 Subject: Работното място @SEAT_ID@ е премахнато
 Defined-By: systemd
 Support: %SUPPORT_URL%
-Documentation: sd-login(3)
+Documentation: man:sd-login(3)
 
 Работното място @SEAT_ID@ вече не е налично.
 
@@ -579,7 +579,6 @@ Support: %SUPPORT_URL%
   		     съответните директории в „/usr/“
 ⁃ "unmerged-bin":    „/usr/sbin“ не е символна връзка „/usr/bin/“
 ⁃ „var-run-bad“:     „/var/run“ не е символна връзка към „/run/“
-⁃ „cgroupsv1“:       системата ползва остарялата йерархия на cgroup v1
 ⁃ „local-hwclock“:   хардуерният часовник на системата е настроен в локално,
   		     а не универсално (UTC) време
 ⁃ „support-ended“:   системата е стартирана след края на обявения срок на

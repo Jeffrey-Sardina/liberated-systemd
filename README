@@ -84,7 +84,8 @@ REQUIREMENTS:
                                 FSCONFIG_SET_FD support for overlayfs layers
                      ≥ 6.16 for coredump pattern '%F' (pidfd) specifier and SO_PASSRIGHTS,
                                 PIDFD_INFO_COREDUMP by ioctl(PIDFD_GET_INFO)
-                     ≥ 6.17 for coredump socket pattern ('@@' prefix)
+                     ≥ 6.17 for coredump socket pattern ('@@' prefix) and SCM_PIDFD
+                                for reaped processes
                      ≥ 6.19 for PIDFD_INFO_SUPPORTED_MASK and PIDFD_INFO_COREDUMP_SIGNAL
                      ≥ 7.0 for the .dm-verity keyring provisioned by systemd-keyring-setup
                      ≥ 7.1 for PIDFD_INFO_COREDUMP_CODE
@@ -150,10 +151,12 @@ REQUIREMENTS:
           CONFIG_KCMP (for the kcmp() syscall, used to be under
                        CONFIG_CHECKPOINT_RESTORE before ~5.12;
                        not needed after 6.10)
+          CONFIG_CHECKPOINT_RESTORE (for setting process titles longer
+                                     than the original argv[0])
           CONFIG_NET_SCHED
           CONFIG_NET_SCH_FQ_CODEL
 
-        Required for CPUShares= in resource control unit settings:
+        Required for CPUWeight= in resource control unit settings:
           CONFIG_CGROUP_SCHED
           CONFIG_FAIR_GROUP_SCHED
 
@@ -480,8 +483,7 @@ WARNINGS and TAINT FLAGS:
         will be set when this condition is detected.
 
         Systemd will also warn when the cgroup support is unavailable in the
-        kernel (taint flag 'cgroups-missing'), the system is using the old
-        cgroup hierarchy (taint flag 'cgroupsv1'), the hardware clock is
+        kernel (taint flag 'cgroups-missing'), the hardware clock is
         running in non-UTC mode (taint flag 'local-hwclock'), the kernel
         overflow UID or GID are not 65534 (taint flags 'overflowuid-not-65534'
         and 'overflowgid-not-65534'), the UID or GID range assigned to the
@@ -504,10 +506,8 @@ VALGRIND:
         systemd-shutdown.
 
 STABLE BRANCHES AND BACKPORTS:
-        Stable branches with backported patches are available in the
-        systemd-stable repo at https://github.com/systemd/systemd-stable.
-
-        Stable branches are started for certain releases of systemd and named
-        after them, e.g. v238-stable. Stable branches are managed by
-        distribution maintainers on an as needed basis. See
+        Stable branches with backported patches are available in the main
+        repository at https://github.com/systemd/systemd. They are started for
+        certain releases of systemd and named after them, e.g. v256-stable, and
+        are maintained by distribution maintainers on an as needed basis. See
         https://systemd.io/BACKPORTS for some more information and examples.

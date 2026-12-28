@@ -124,10 +124,8 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 - Remove any support for booting without /usr pre-mounted in the initrd entirely.
   Update INITRD_INTERFACE.md accordingly.
 
-- remove cgroups v1 support (overdue since EOY 2023). As per
-  https://lists.freedesktop.org/archives/systemd-devel/2022-July/048120.html
-  and then rework cgroupsv2 support around fds, i.e. keep one fd per active
-  unit around, and always operate on that, instead of cgroup fs paths.
+- rework cgroupsv2 support around fds, i.e. keep one fd per active unit
+  around, and always operate on that, instead of cgroup fs paths.
 
 - drop support for LOOP_CONFIGURE-less loopback block devices, once kernel
   baseline is 5.8.
@@ -138,12 +136,54 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 
 - Consider removing root=gpt-auto, and push people to use root=dissect instead.
 
-- remove any trace of "cpuacct" cgroup controller, it's a cgroupv1 thing.
-  similar "devices"
-
 - drop socket_xattr_supported() once our baseline is kernel 7.0
 
 ## Features
+
+- mitigate fds that stall when they are closed. The last close of an fd can
+  block for an unbounded time: FUSE sends ->flush and release to a userspace
+  server, NFS and other remote file systems wait for their server, sockets
+  (kTLS, TCP, anything networking related) wait for the network, and splice
+  waits for page faults beneath the pipe lock. A slow disk or broken writeback
+  has the same effect. Whoever drops the last reference pays: fput() runs the
+  final __fput() from task work when the task returns to userspace. So PID 1
+  and other long-running services that receive fds from untrusted peers can be
+  stalled by closing them. This doesn't have to be malicious, think of an NFS
+  server that answers one request every four hours. The kernel cannot tell
+  "benign but slow" from "malicious". Asynchronous close in the kernel is not
+  an option. It only moves the problem into workqueues full of files nobody can
+  observe anymore. That already happens where the kernel has no task to charge:
+  kthreads and interrupts punt to the delayed_fput workqueue, and fds left in
+  an unreceived SCM_RIGHTS message are put by the AF_UNIX garbage collector,
+  so an unprivileged user, even one in a container, can stall a host kworker.
+  Some kernel cases get fixed one by one (kTLS, splice), but FUSE is a
+  userspace-managed file system and cannot be fixed. So this can only be
+  mitigated, not solved, much like quadratic IPC spam of PID 1:
+  - no unprivileged FUSE. FUSE is untrusted for unprivileged users, see
+    docs/SECURITY.md.
+  - default timeouts for FUSE requests. The kernel has
+    /proc/sys/fs/fuse/default_request_timeout and max_request_timeout (both in
+    seconds, 0 means no timeout). Think about shipping a default in
+    sysctl.d/50-default.conf. A wedged FUSE connection can always be aborted
+    via /sys/fs/fuse/connections/<dev>/abort.
+  - fd filtering on the sender side. Once the kernel can drop files from
+    SCM_RIGHTS at sendmsg() time, in the sender's context, so that they never
+    reach the receiver, use it with a strict policy by default for public
+    sockets such as the public varlink sockets.
+  - a close policy for fds received over SCM_RIGHTS. By default close fds of
+    local file systems inline and shunt pipes, sockets and anything networking
+    related, remote file systems and FUSE (technically kinda remote) to the
+    asynchronous close workers ("(sd-closer)"). A stricter variant: only close
+    inline fds on file systems we consider trusted (ext4, xfs, btrfs, f2fs,
+    erofs, etc.) and shunt everything else received over SCM_RIGHTS.
+  - if push comes to shove: at least for FUSE and NFS remember the fds whose
+    close is wedged and give them a timeout, e.g. 5min. If such an fd is still
+    around after that, kill the offending FUSE connection or file system via
+    the abort file above, or for NFS by writing 1 to
+    /sys/fs/nfs/<major>:<minor>/shutdown.
+
+- in systemd-cordump, if a process in a userns crashes, determine owner of it,
+  and include it in the ACL for the coredump.
 
 - wherever we parse a file access mode complain loudly about access modes with
   "negative" group member masks. i.e. if the "g" part has fewer privs than the
@@ -1345,10 +1385,6 @@ SPDX-License-Identifier: LGPL-2.1-or-later
     Benefit: nspawn --ephemeral would start working nicely with the journal.
   - assign MESSAGE_ID to log messages about failed services
   - check if loop in decompress_blob_xz() is necessary
-  - log pidfid as another field, i.e. _PIDFDID=
-  - beef up ClientContext logic to store pidfd_id of peer, to validate
-    we really use the right cache entry
-  - log client's pidfd id as a new automatic field _PIDFDID= or so.
   - split up ClientContext cache in two: one cache keyed by pid/pidfdid
     with process information, and another one keyed by cgroup path/cgroupid with
     cgroup information. This way if a service consisting of many logging
@@ -1818,8 +1854,6 @@ SPDX-License-Identifier: LGPL-2.1-or-later
   - when main nspawn supervisor process gets suspended due to SIGSTOP/SIGTTOU
     or so, freeze the payload too.
   - support time namespaces
-  - on cgroupsv1 issue cgroup empty handler process based on host events, so
-    that we make cgroup agent logic safe
   - add API to invoke binary in container, then use that as fallback in
     "machinectl shell"
   - make nspawn suitable for shell pipelines: instead of triggering a hangup
@@ -1979,7 +2013,6 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 - **PidRef conversion work:**
   - cg_pid_get_xyz()
   - pid_from_same_root_fs()
-  - get_ctty_devnr()
   - actually wait for POLLIN on pidref's pidfd in service logic
   - openpt_allocate_in_namespace()
   - unit_attach_pid_to_cgroup_via_bus()
@@ -2722,7 +2755,6 @@ SPDX-License-Identifier: LGPL-2.1-or-later
     - 1.x is stable and has a hard dependency on gnutls
     - 2.x is in development and has openssl support
     - Worth testing against 2.x in our CI?
-  - port fsprg over to openssl
 
 - **unit files:**
   - allow port=0 in .socket units
@@ -2774,7 +2806,6 @@ SPDX-License-Identifier: LGPL-2.1-or-later
   - systemd-bless-boot
   - systemd-measure
   - systemd-dissect
-  - systemd-sysupdate
   - systemd-analyze
   - kernel-install
   - systemd-mount (with PK so that desktop environments could use it to mount disks)

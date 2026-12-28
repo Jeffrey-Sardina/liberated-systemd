@@ -12,6 +12,10 @@
 #include "string-util.h"
 #include "strv.h"
 
+/* Identifies the JSON object as a Varlink interface definition, in the style of the UAPI.16 manifest's
+ * "application/vnd.uapi.16.manifest". */
+#define VARLINK_IDL_JSON_MEDIA_TYPE "application/vnd.uapi.20.interface"
+
 /* The array order is the canonical order in which method flags are emitted. */
 static const struct {
         sd_varlink_symbol_flags_t flag;
@@ -105,6 +109,10 @@ static int varlink_idl_json_enum_values(const sd_varlink_symbol *symbol, sd_json
                                                                    FLAGS_SET(field->field_flags, SD_VARLINK_EXPERIMENTAL),
                                                                    "experimental",
                                                                    true),
+                                                   JSON_BUILD_PAIR_CONDITION_BOOLEAN(
+                                                                   FLAGS_SET(field->field_flags, SD_VARLINK_OBSOLETE),
+                                                                   "obsolete",
+                                                                   true),
                                                    JSON_BUILD_PAIR_STRING_NON_EMPTY("comment", comment));
                 if (r < 0)
                         return r;
@@ -140,6 +148,10 @@ static int varlink_idl_json_one_field(const sd_varlink_field *field, const char 
                                            JSON_BUILD_PAIR_CONDITION_BOOLEAN(
                                                            FLAGS_SET(field->field_flags, SD_VARLINK_EXPERIMENTAL),
                                                            "experimental",
+                                                           true),
+                                           JSON_BUILD_PAIR_CONDITION_BOOLEAN(
+                                                           FLAGS_SET(field->field_flags, SD_VARLINK_OBSOLETE),
+                                                           "obsolete",
                                                            true));
         if (r < 0)
                 return r;
@@ -319,6 +331,10 @@ static int varlink_idl_json_symbol(const sd_varlink_symbol *symbol, const char *
                                                            FLAGS_SET(symbol->symbol_flags, SD_VARLINK_EXPERIMENTAL),
                                                            "experimental",
                                                            true),
+                                           JSON_BUILD_PAIR_CONDITION_BOOLEAN(
+                                                           FLAGS_SET(symbol->symbol_flags, SD_VARLINK_OBSOLETE),
+                                                           "obsolete",
+                                                           true),
                                            JSON_BUILD_PAIR_STRING_NON_EMPTY("comment", comment));
         if (r < 0)
                 return r;
@@ -496,10 +512,15 @@ _public_ int sd_varlink_idl_format_json(const sd_varlink_interface *interface, s
 
         r = sd_json_variant_merge_objectbo(
                         &v,
+                        SD_JSON_BUILD_PAIR_STRING("mediaType", VARLINK_IDL_JSON_MEDIA_TYPE),
                         SD_JSON_BUILD_PAIR_STRING("name", interface->name),
                         JSON_BUILD_PAIR_CONDITION_BOOLEAN(
                                         FLAGS_SET(interface->interface_flags, SD_VARLINK_EXPERIMENTAL),
                                         "experimental",
+                                        true),
+                        JSON_BUILD_PAIR_CONDITION_BOOLEAN(
+                                        FLAGS_SET(interface->interface_flags, SD_VARLINK_OBSOLETE),
+                                        "obsolete",
                                         true),
                         JSON_BUILD_PAIR_STRING_NON_EMPTY("comment", interface_comment),
                         SD_JSON_BUILD_PAIR_VARIANT("symbols", symbols));

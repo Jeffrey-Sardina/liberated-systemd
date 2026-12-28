@@ -18,7 +18,9 @@ ConditionVirtualization=!container
 [Socket]
 ListenStream=/run/systemd/report/io.systemd.HWMon
 FileDescriptorName=varlink
+Symlinks=/run/varlink/registry/io.systemd.Metrics/io.systemd.HWMon
 SocketMode=0666
+AcceptFileDescriptors=no
 Accept=yes
 MaxConnectionsPerSource=16
 RemoveOnStop=yes

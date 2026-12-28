@@ -16,6 +16,7 @@
 #include "resolved-def.h"
 #include "resolved-dns-cache.h"
 #include "resolved-dns-dnssec.h"
+#include "set.h"
 #include "tests.h"
 #include "time-util.h"
 #include "tmpfile-util.h"
@@ -114,6 +115,16 @@ static void answer_add_cname(PutArgs *args, DnsResourceKey *key, const char *ali
         rr = dns_resource_record_new(key);
         ASSERT_NOT_NULL(rr);
         rr->cname.name = checked_strdup(alias);
+        rr->ttl = ttl;
+        dns_answer_add(args->answer, rr, 1, flags, /* rrsig= */ NULL);
+}
+
+static void answer_add_dname(PutArgs *args, DnsResourceKey *key, const char *alias, int ttl, DnsAnswerFlags flags) {
+        _cleanup_(dns_resource_record_unrefp) DnsResourceRecord *rr = NULL;
+
+        rr = dns_resource_record_new(key);
+        ASSERT_NOT_NULL(rr);
+        rr->dname.name = checked_strdup(alias);
         rr->ttl = ttl;
         dns_answer_add(args->answer, rr, 1, flags, /* rrsig= */ NULL);
 }
@@ -612,6 +623,61 @@ TEST(dns_cache_lookup_miss) {
         ASSERT_EQ(dns_answer_size(ret_answer), 0u);
 }
 
+TEST(dns_cache_lookup_dname_skips_owner) {
+        _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
+        _cleanup_(put_args_unrefp) PutArgs put_args = mk_put_args();
+        _cleanup_(dns_answer_unrefp) DnsAnswer *ret_answer = NULL;
+        _cleanup_(dns_packet_unrefp) DnsPacket *ret_full_packet = NULL;
+        _cleanup_(dns_resource_key_unrefp) DnsResourceKey *dname_key = NULL, *key = NULL;
+        _cleanup_(dns_resource_record_unrefp) DnsResourceRecord *rr = NULL;
+        uint64_t ret_query_flags;
+        int ret_rcode;
+
+        put_args.key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "sub.example.com");
+        ASSERT_NOT_NULL(put_args.key);
+        dname_key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_DNAME, "example.com");
+        ASSERT_NOT_NULL(dname_key);
+        answer_add_dname(&put_args, dname_key, "target.example", 3600, DNS_ANSWER_CACHEABLE);
+        ASSERT_OK(cache_put(&cache, &put_args));
+
+        key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "example.com");
+        ASSERT_NOT_NULL(key);
+        ASSERT_OK_ZERO(dns_cache_lookup(&cache, key, /* query_flags= */ 0, &ret_rcode, &ret_answer, &ret_full_packet, &ret_query_flags, /* ret_dnssec_result= */ NULL));
+
+        key = dns_resource_key_unref(key);
+        key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "other.example.com");
+        ASSERT_NOT_NULL(key);
+        ASSERT_OK_POSITIVE(dns_cache_lookup(&cache, key, /* query_flags= */ 0, &ret_rcode, &ret_answer, &ret_full_packet, &ret_query_flags, /* ret_dnssec_result= */ NULL));
+
+        ASSERT_EQ(dns_answer_size(ret_answer), 1u);
+        rr = dns_resource_record_new(dname_key);
+        ASSERT_NOT_NULL(rr);
+        rr->dname.name = checked_strdup("target.example");
+        rr->ttl = 3600;
+        ASSERT_TRUE(dns_answer_contains(ret_answer, rr));
+}
+
+TEST(dns_cache_lookup_dname_skips_root) {
+        _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
+        _cleanup_(put_args_unrefp) PutArgs put_args = mk_put_args();
+        _cleanup_(dns_resource_key_unrefp) DnsResourceKey *key = NULL;
+        _cleanup_(dns_answer_unrefp) DnsAnswer *answer = NULL;
+        _cleanup_(dns_packet_unrefp) DnsPacket *full_packet = NULL;
+        uint64_t query_flags;
+        int rcode;
+
+        put_args.key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_DNAME, ".");
+        ASSERT_NOT_NULL(put_args.key);
+        answer_add_dname(&put_args, put_args.key, "target.example", 3600, DNS_ANSWER_CACHEABLE);
+        ASSERT_OK(cache_put(&cache, &put_args));
+        ASSERT_EQ(dns_cache_size(&cache), 1u);
+
+        key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "example.com");
+        ASSERT_NOT_NULL(key);
+        ASSERT_OK_ZERO(dns_cache_lookup(&cache, key, /* query_flags= */ 0, &rcode, &answer, &full_packet,
+                                        &query_flags, /* ret_dnssec_result= */ NULL));
+}
+
 TEST(dns_cache_lookup_success) {
         _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
         _cleanup_(put_args_unrefp) PutArgs put_args = mk_put_args();
@@ -1107,34 +1173,41 @@ TEST(dns_cache_prune) {
         _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
         _cleanup_(put_args_unrefp) PutArgs put_args = mk_put_args();
         DnsResourceKey *key = NULL;
+        DnsResourceRecord *rr;
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "ns1.example.com");
         ASSERT_NOT_NULL(key);
-        answer_add_a(&put_args, key, 0xc0a8017f, 1, DNS_ANSWER_CACHEABLE);
+        answer_add_a(&put_args, key, 0xc0a8017f, 3600, DNS_ANSWER_CACHEABLE);
         dns_resource_key_unref(key);
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "ns2.example.com");
         ASSERT_NOT_NULL(key);
-        answer_add_a(&put_args, key, 0x7f01a8cc, 3, DNS_ANSWER_CACHEABLE);
+        answer_add_a(&put_args, key, 0x7f01a8cc, 3600, DNS_ANSWER_CACHEABLE);
         dns_resource_key_unref(key);
 
-        cache_put(&cache, &put_args);
-
+        ASSERT_OK(cache_put(&cache, &put_args));
         dns_cache_prune(&cache);
         ASSERT_EQ(dns_cache_size(&cache), 2u);
-        ASSERT_TRUE(dns_cache_expiry_in_one_second(&cache, now(CLOCK_BOOTTIME)));
-
-        sleep(2);
-
-        dns_cache_prune(&cache);
-        ASSERT_EQ(dns_cache_size(&cache), 1u);
-        ASSERT_TRUE(dns_cache_expiry_in_one_second(&cache, now(CLOCK_BOOTTIME)));
-
-        sleep(2);
-
-        dns_cache_prune(&cache);
-        ASSERT_TRUE(dns_cache_is_empty(&cache));
         ASSERT_FALSE(dns_cache_expiry_in_one_second(&cache, now(CLOCK_BOOTTIME)));
+        ASSERT_TRUE(dns_cache_expiry_in_one_second(&cache, usec_add(now(CLOCK_BOOTTIME), USEC_PER_HOUR - USEC_PER_SEC)));
+
+        /* An expired RRSIG makes a record eligible for pruning immediately, whereas a zero TTL would
+         * bypass the cache. Reinsert the answer with one, then both records expired so we don't have to
+         * wake up between two short TTLs. */
+        unsigned remaining = 2;
+        DNS_ANSWER_FOREACH(rr, put_args.answer) {
+                rr->expiry = 0;
+                ASSERT_OK(cache_put(&cache, &put_args));
+                ASSERT_EQ(dns_cache_size(&cache), 2u);
+                ASSERT_TRUE(dns_cache_expiry_in_one_second(&cache, now(CLOCK_BOOTTIME)));
+
+                dns_cache_prune(&cache);
+                remaining--;
+                ASSERT_EQ(dns_cache_size(&cache), remaining);
+                ASSERT_FALSE(dns_cache_expiry_in_one_second(&cache, now(CLOCK_BOOTTIME)));
+        }
+
+        ASSERT_TRUE(dns_cache_is_empty(&cache));
 }
 
 /* The tests below pin where an entry's expiry lands by probing dns_cache_expiry_in_one_second() with
@@ -1298,6 +1371,7 @@ TEST(dns_cache_export_shared_to_packet) {
         _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
         _cleanup_(put_args_unrefp) PutArgs args1 = mk_put_args(), args2 = mk_put_args();
         _cleanup_(dns_packet_unrefp) DnsPacket *packet = NULL;
+        _cleanup_set_free_ Set *keys = NULL;
         DnsResourceKey *key = NULL;
 
         args1.protocol = DNS_PROTOCOL_MDNS;
@@ -1305,11 +1379,13 @@ TEST(dns_cache_export_shared_to_packet) {
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "shared.example.com");
         ASSERT_NOT_NULL(key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, key));
         answer_add_a(&args1, key, 0xc0a8017f, 3600, DNS_ANSWER_CACHEABLE | DNS_ANSWER_SHARED_OWNER);
         dns_resource_key_unref(key);
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "unshared.example.com");
         ASSERT_NOT_NULL(key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, key));
         answer_add_a(&args1, key, 0xa87f01c0, 2400, DNS_ANSWER_CACHEABLE);
         dns_resource_key_unref(key);
 
@@ -1318,13 +1394,15 @@ TEST(dns_cache_export_shared_to_packet) {
         args2.protocol = DNS_PROTOCOL_DNS;
         args2.key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "dns.example.com");
         ASSERT_NOT_NULL(args2.key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, args2.key));
         args2.rcode = DNS_RCODE_SUCCESS;
         answer_add_a(&args2, args2.key, 0xa9fe0100, 2400, DNS_ANSWER_CACHEABLE);
         cache_put(&cache, &args2);
 
         dns_packet_new(&packet, DNS_PROTOCOL_MDNS, /* min_alloc_dsize= */ 0, DNS_PACKET_SIZE_MAX);
         ASSERT_NOT_NULL(packet);
-        ASSERT_OK(dns_cache_export_shared_to_packet(&cache, packet, /* ts= */ 0, 50));
+        ASSERT_OK(dns_cache_export_shared_to_packet(&cache, packet, keys, /* ts= */ 0,
+                                                    /* reserve= */ 0, DNS_PACKET_SIZE_MAX));
 
         const uint8_t data[] = {
                         0x00, 0x00,     0x00, 0x00,
@@ -1348,6 +1426,7 @@ TEST(dns_cache_export_shared_to_packet_multi) {
         _cleanup_(dns_cache_unrefp) DnsCache cache = new_cache();
         _cleanup_(put_args_unrefp) PutArgs put_args = mk_put_args();
         _cleanup_(dns_packet_unrefp) DnsPacket *packet = NULL;
+        _cleanup_set_free_ Set *keys = NULL;
         DnsResourceKey *key = NULL;
 
         put_args.protocol = DNS_PROTOCOL_MDNS;
@@ -1355,16 +1434,19 @@ TEST(dns_cache_export_shared_to_packet_multi) {
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "shared1.example.com");
         ASSERT_NOT_NULL(key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, key));
         answer_add_a(&put_args, key, 0xc0a8017f, 3600, DNS_ANSWER_CACHEABLE | DNS_ANSWER_SHARED_OWNER);
         dns_resource_key_unref(key);
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "unshared.example.com");
         ASSERT_NOT_NULL(key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, key));
         answer_add_a(&put_args, key, 0xa87f01c0, 2400, DNS_ANSWER_CACHEABLE);
         dns_resource_key_unref(key);
 
         key = dns_resource_key_new(DNS_CLASS_IN, DNS_TYPE_A, "shared2.example.com");
         ASSERT_NOT_NULL(key);
+        ASSERT_OK(set_ensure_put(&keys, &dns_resource_key_hash_ops, key));
         answer_add_a(&put_args, key, 0x7f01a8cc, 1800, DNS_ANSWER_CACHEABLE | DNS_ANSWER_SHARED_OWNER);
         dns_resource_key_unref(key);
 
@@ -1372,7 +1454,6 @@ TEST(dns_cache_export_shared_to_packet_multi) {
 
         dns_packet_new(&packet, DNS_PROTOCOL_MDNS, /* min_alloc_dsize= */ 0, DNS_PACKET_SIZE_MAX);
         ASSERT_NOT_NULL(packet);
-        ASSERT_OK(dns_cache_export_shared_to_packet(&cache, packet, /* ts= */ 0, 1));
 
         const uint8_t data1[] = {
                         0x00, 0x00,     0x00, 0x00,
@@ -1406,7 +1487,9 @@ TEST(dns_cache_export_shared_to_packet_multi) {
 
         size_t size1 = sizeof(data1), size2 = sizeof(data2);
 
-        /* cache key order is not deterministic; the packets could come out in either order */
+        /* Reserve half the first packet for authorities, leaving room for exactly one answer. */
+        ASSERT_OK(dns_cache_export_shared_to_packet(&cache, packet, keys, /* ts= */ 0, size1, 2 * size1));
+        ASSERT_NOT_NULL(packet->more);
 
         if (memcmp(DNS_PACKET_DATA(packet), data1, size1) == 0) {
                 ASSERT_MEMEQ_NN(DNS_PACKET_DATA(packet), packet->size, data1, size1);

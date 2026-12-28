@@ -368,6 +368,43 @@ int config_parse_unit_string_printf(
         return config_parse_string(unit, filename, line, section, section_line, lvalue, ltype, k, data, userdata);
 }
 
+int config_parse_unit_description(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section,
+                unsigned section_line,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data,
+                void *userdata) {
+
+        _cleanup_free_ char *k = NULL;
+        Unit *u = ASSERT_PTR(userdata);
+        int r;
+
+        assert(filename);
+        assert(lvalue);
+        assert(rvalue);
+
+        r = unit_full_printf(u, rvalue, &k);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Failed to resolve unit specifiers in '%s', ignoring: %m", rvalue);
+                return 0;
+        }
+
+        r = unit_set_description(u, k);
+        if (r == -ENOMEM)
+                return log_oom();
+        if (r < 0) {
+                _cleanup_free_ char *escaped = cescape(k);
+                log_syntax(unit, LOG_WARNING, filename, line, r, "Unit description contains control characters or invalid UTF-8, ignoring: %s", strna(escaped));
+        }
+
+        return 0;
+}
+
 int config_parse_reboot_parameter(
                 const char *unit,
                 const char *filename,
@@ -2525,6 +2562,30 @@ int config_parse_service_timeout_abort(
         return 0;
 }
 
+int config_parse_service_stability_sec(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section,
+                unsigned section_line,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data,
+                void *userdata) {
+
+        Service *s = ASSERT_PTR(userdata);
+        int r;
+
+        /* The TimeoutAbortSec= parser tells an empty value apart from a set one. An empty value selects the
+         * default for the service type, which is only known once all settings have been loaded. */
+        r = config_parse_timeout_abort(unit, filename, line, section, section_line, lvalue, ltype, rvalue,
+                                       &s->stability_usec, s);
+        if (r >= 0)
+                s->stability_usec_set = r;
+        return 0;
+}
+
 int config_parse_user_group_compat(
                 const char *unit,
                 const char *filename,
@@ -3603,13 +3664,11 @@ int config_parse_address_families(
         assert(lvalue);
         assert(rvalue);
 
-        r = parse_address_families(rvalue, &c->address_families, &is_allowlist);
-        /* Copy back unconditionally: parse_address_families() may have partially populated
-         * c->address_families before failing, so keep is_allowlist in sync with that state. */
-        c->address_families_allow_list = is_allowlist;
+        r = parse_address_families_full(rvalue, &c->address_families, &is_allowlist, unit, filename, line);
         if (r < 0)
                 return log_syntax_parse_error(unit, filename, line, r, lvalue, rvalue);
 
+        c->address_families_allow_list = is_allowlist;
         return 0;
 }
 #endif
@@ -6168,7 +6227,7 @@ int config_parse_mount_node(
         return config_parse_string(unit, filename, line, section, section_line, lvalue, ltype, path, data, userdata);
 }
 
-int config_parse_concurrency_max(
+int config_parse_unsigned_or_infinity(
                 const char *unit,
                 const char *filename,
                 unsigned line,
@@ -6180,10 +6239,10 @@ int config_parse_concurrency_max(
                 void *data,
                 void *userdata) {
 
-        unsigned *concurrency_max = ASSERT_PTR(data);
+        unsigned *value = ASSERT_PTR(data);
 
         if (isempty(rvalue) || streq(rvalue, "infinity")) {
-                *concurrency_max = UINT_MAX;
+                *value = UINT_MAX;
                 return 0;
         }
 
@@ -6479,6 +6538,7 @@ void unit_dump_config_items(FILE *f) {
                 { config_parse_exec_mount_propagation_flag,
                                                       "MOUNTFLAG" },
                 { config_parse_unit_string_printf,    "STRING" },
+                { config_parse_unit_description,      "STRING" },
                 { config_parse_trigger_unit,          "UNIT" },
                 { config_parse_timer,                 "TIMER" },
                 { config_parse_path_spec,             "PATH" },

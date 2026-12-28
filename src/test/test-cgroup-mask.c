@@ -4,6 +4,7 @@
 #include "cgroup-util.h"
 #include "manager.h"
 #include "rm-rf.h"
+#include "slice.h"
 #include "tests.h"
 #include "unit.h"
 
@@ -123,6 +124,75 @@ TEST_RET(cgroup_mask, .sd_booted = true) {
         return 0;
 }
 
+TEST_RET(cgroup_realize_family) {
+        _cleanup_(rm_rf_physical_and_freep) char *runtime_dir = NULL;
+        _cleanup_(manager_freep) Manager *m = NULL;
+        Unit *root, *parent, *keep, *a, *b, *u;
+        int r;
+
+        ASSERT_NOT_NULL(runtime_dir = setup_fake_runtime_dir());
+        r = manager_new(RUNTIME_SCOPE_USER, MANAGER_TEST_RUN_MINIMAL, &m);
+        if (manager_errno_skip_test(r))
+                return log_tests_skipped_errno(r, "manager_new");
+        ASSERT_OK(r);
+
+        ASSERT_OK(unit_new_for_name(m, sizeof(Slice), "-.slice", &root));
+        ASSERT_OK(unit_new_for_name(m, sizeof(Slice), "test.slice", &parent));
+        ASSERT_OK(unit_new_for_name(m, sizeof(Slice), "test-keep.slice", &keep));
+        ASSERT_OK(unit_new_for_name(m, sizeof(Slice), "test-a.slice", &a));
+        ASSERT_OK(unit_new_for_name(m, sizeof(Slice), "test-b.slice", &b));
+        root->load_state = UNIT_LOADED;
+        parent->load_state = UNIT_LOADED;
+        ASSERT_OK(unit_add_dependency(parent, UNIT_IN_SLICE, root, /* add_reference= */ true, UNIT_DEPENDENCY_IMPLICIT));
+        FOREACH_ARGUMENT(u, keep, a, b) {
+                u->load_state = UNIT_LOADED;
+                ASSERT_OK(unit_add_dependency(u, UNIT_IN_SLICE, parent, /* add_reference= */ true, UNIT_DEPENDENCY_IMPLICIT));
+        }
+        SLICE(a)->cgroup_context.cpu_weight = SLICE(b)->cgroup_context.cpu_weight = CGROUP_WEIGHT_DEFAULT;
+
+        /* Model already realized cgroups. The minimal manager has no supported controllers, so checking
+         * their masks requires no access to cgroupfs. */
+        CGroupRuntime *rt = ASSERT_PTR(unit_setup_cgroup_runtime(root));
+        CGroupRuntime *p = ASSERT_PTR(unit_setup_cgroup_runtime(parent));
+        CGroupRuntime *k = ASSERT_PTR(unit_setup_cgroup_runtime(keep));
+        ASSERT_NOT_NULL(rt->cgroup_path = strdup("/"));
+        ASSERT_NOT_NULL(p->cgroup_path = strdup("/test.slice"));
+        ASSERT_NOT_NULL(k->cgroup_path = strdup("/test.slice/test-keep.slice"));
+        rt->cgroup_invalidated_mask = p->cgroup_invalidated_mask = k->cgroup_invalidated_mask = 0;
+        SLICE(keep)->state = SLICE_ACTIVE;
+
+        ASSERT_TRUE(FLAGS_SET(unit_get_members_mask(parent), CGROUP_MASK_CPU));
+        ASSERT_TRUE(FLAGS_SET(unit_get_members_mask(root), CGROUP_MASK_CPU));
+        unit_free(a);
+        ASSERT_FALSE(p->cgroup_members_mask_valid); /* No eager scan of the active sibling. */
+        ASSERT_FALSE(rt->cgroup_members_mask_valid);
+        ASSERT_TRUE(parent->in_cgroup_realize_queue);
+        ASSERT_TRUE(root->in_cgroup_realize_queue);
+        ASSERT_TRUE(parent->cgroup_members_need_check);
+        ASSERT_TRUE(root->cgroup_members_need_check);
+        ASSERT_PTR_EQ(m->cgroup_realize_queue, parent);
+        ASSERT_PTR_EQ(parent->cgroup_realize_queue_next, root);
+        ASSERT_TRUE(FLAGS_SET(unit_get_members_mask(parent), CGROUP_MASK_CPU));
+        ASSERT_TRUE(FLAGS_SET(unit_get_members_mask(root), CGROUP_MASK_CPU));
+        unit_free(b);
+        ASSERT_FALSE(p->cgroup_members_mask_valid); /* Invalidate again even though the slice is queued. */
+        ASSERT_FALSE(rt->cgroup_members_mask_valid);
+        ASSERT_FALSE(FLAGS_SET(unit_get_members_mask(parent), CGROUP_MASK_CPU));
+        ASSERT_FALSE(FLAGS_SET(unit_get_members_mask(root), CGROUP_MASK_CPU));
+        ASSERT_PTR_EQ(m->cgroup_realize_queue, parent);
+        ASSERT_PTR_EQ(parent->cgroup_realize_queue_next, root);
+
+        /* Synchronously realizing the slice must not cancel the deferred check of the surviving member. */
+        ASSERT_OK(unit_realize_cgroup(parent));
+        unit_invalidate_cgroup_members_masks(keep);
+        ASSERT_EQ(manager_dispatch_cgroup_realize_queue(m), 0U);
+        ASSERT_TRUE(k->cgroup_members_mask_valid);
+        ASSERT_FALSE(parent->cgroup_members_need_check);
+        ASSERT_FALSE(root->cgroup_members_need_check);
+        ASSERT_NULL(m->cgroup_realize_queue);
+        return 0;
+}
+
 static void test_cg_mask_to_string_one(CGroupMask mask, const char *t) {
         _cleanup_free_ char *b = NULL;
 
@@ -132,20 +202,27 @@ static void test_cg_mask_to_string_one(CGroupMask mask, const char *t) {
 
 TEST(cg_mask_to_string) {
         test_cg_mask_to_string_one(/* mask= */ 0, NULL);
-        test_cg_mask_to_string_one(_CGROUP_MASK_ALL, "cpu cpuacct cpuset io blkio memory devices pids bpf-firewall bpf-devices bpf-foreign bpf-socket-bind bpf-restrict-network-interfaces bpf-bind-network-interface");
+        test_cg_mask_to_string_one(_CGROUP_MASK_ALL, "cpu cpuset io memory pids bpf-firewall bpf-devices bpf-foreign bpf-socket-bind bpf-restrict-network-interfaces bpf-bind-network-interface");
         test_cg_mask_to_string_one(CGROUP_MASK_CPU, "cpu");
-        test_cg_mask_to_string_one(CGROUP_MASK_CPUACCT, "cpuacct");
         test_cg_mask_to_string_one(CGROUP_MASK_CPUSET, "cpuset");
         test_cg_mask_to_string_one(CGROUP_MASK_IO, "io");
-        test_cg_mask_to_string_one(CGROUP_MASK_BLKIO, "blkio");
         test_cg_mask_to_string_one(CGROUP_MASK_MEMORY, "memory");
-        test_cg_mask_to_string_one(CGROUP_MASK_DEVICES, "devices");
         test_cg_mask_to_string_one(CGROUP_MASK_PIDS, "pids");
-        test_cg_mask_to_string_one(CGROUP_MASK_CPU|CGROUP_MASK_CPUACCT, "cpu cpuacct");
+        test_cg_mask_to_string_one(CGROUP_MASK_CPU|CGROUP_MASK_CPUSET, "cpu cpuset");
         test_cg_mask_to_string_one(CGROUP_MASK_CPU|CGROUP_MASK_PIDS, "cpu pids");
-        test_cg_mask_to_string_one(CGROUP_MASK_CPUACCT|CGROUP_MASK_PIDS, "cpuacct pids");
-        test_cg_mask_to_string_one(CGROUP_MASK_DEVICES|CGROUP_MASK_PIDS, "devices pids");
-        test_cg_mask_to_string_one(CGROUP_MASK_IO|CGROUP_MASK_BLKIO, "io blkio");
+        test_cg_mask_to_string_one(CGROUP_MASK_CPUSET|CGROUP_MASK_PIDS, "cpuset pids");
+        test_cg_mask_to_string_one(CGROUP_MASK_IO|CGROUP_MASK_MEMORY, "io memory");
+}
+
+TEST(cg_mask_from_string) {
+        CGroupMask mask;
+
+        ASSERT_OK(cg_mask_from_string("cpu cpuset io memory pids", &mask));
+        ASSERT_CGROUP_MASK(mask, CGROUP_MASK_V2);
+
+        /* A manager that still knew the cgroup v1 controllers may have serialized them */
+        ASSERT_OK(cg_mask_from_string("cpu cpuacct io blkio memory devices pids", &mask));
+        ASSERT_CGROUP_MASK(mask, CGROUP_MASK_CPU|CGROUP_MASK_IO|CGROUP_MASK_MEMORY|CGROUP_MASK_PIDS);
 }
 
 static void cgroup_device_permissions_test_normalize(const char *a, const char *b) {

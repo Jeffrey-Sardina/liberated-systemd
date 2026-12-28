@@ -15,6 +15,7 @@
 #include "ansi-color.h"
 #include "ask-password-api.h"
 #include "creds-util.h"
+#include "env-util.h"
 #include "fd-util.h"
 #include "fileio.h"
 #include "format-util.h"
@@ -126,12 +127,9 @@ static usec_t keyring_cache_timeout(void) {
         if (saved_timeout_set)
                 return saved_timeout;
 
-        const char *e = secure_getenv("SYSTEMD_ASK_PASSWORD_KEYRING_TIMEOUT_SEC");
-        if (e) {
-                r = parse_sec(e, &saved_timeout);
-                if (r < 0)
-                        log_debug_errno(r, "Invalid value in $SYSTEMD_ASK_PASSWORD_KEYRING_TIMEOUT_SEC, ignoring: %s", e);
-        }
+        r = secure_getenv_usec("SYSTEMD_ASK_PASSWORD_KEYRING_TIMEOUT_SEC", &saved_timeout);
+        if (r < 0 && r != -ENXIO)
+                log_debug_errno(r, "Invalid value in $SYSTEMD_ASK_PASSWORD_KEYRING_TIMEOUT_SEC, ignoring: %m");
 
         saved_timeout_set = true;
 
@@ -962,9 +960,9 @@ static int create_socket(const char *askpwdir, char **ret) {
         assert(askpwdir);
         assert(ret);
 
-        fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        fd = xsocket(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0);
         if (fd < 0)
-                return -errno;
+                return fd;
 
         if (asprintf(&path, "%s/sck.%" PRIx64, askpwdir, random_u64()) < 0)
                 return -ENOMEM;
@@ -981,8 +979,6 @@ static int create_socket(const char *askpwdir, char **ret) {
         r = setsockopt_int(fd, SOL_SOCKET, SO_PASSCRED, /* value= */ true);
         if (r < 0)
                 return r;
-
-        (void) setsockopt_int(fd, SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
 
         *ret = TAKE_PTR(path);
         return TAKE_FD(fd);

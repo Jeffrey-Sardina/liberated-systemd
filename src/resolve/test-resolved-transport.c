@@ -16,6 +16,7 @@
 #include "resolved-dns-transport-dot.h"
 #include "resolved-link.h"
 #include "resolved-manager.h"
+#include "socket-util.h"
 #include "tests.h"
 
 /* All feature levels, in the documented order from worst to best */
@@ -777,7 +778,7 @@ static DnsStream* idle_stream_new(Manager *m, int *ret_peer) {
         assert(ret_peer);
 
         /* A stream on one end of a socket pair, which never sees any traffic */
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, fd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, fd));
         ASSERT_OK(dns_stream_new(m, &stream, DNS_STREAM_LOOKUP, DNS_PROTOCOL_DNS, fd[0], /* tfo_address= */ NULL,
                                  on_stream_packet_unexpected, /* complete= */ NULL, USEC_PER_HOUR));
         TAKE_FD(fd[0]);
@@ -1088,7 +1089,7 @@ TEST(policy_drops_stream) {
                 ASSERT_EQ((DnsTransportKind) dns_server_possible_feature_level(s).transport, DNS_TRANSPORT_DNS);
                 ASSERT_NULL(s->transports[DNS_TRANSPORT_DOT]->stream);
 
-                stream = dns_stream_unref(stream);
+                dns_stream_unref(stream);
                 peer = safe_close(peer);
         }
 

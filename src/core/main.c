@@ -119,6 +119,7 @@
 #include "user-util.h"
 #include "utf8.h"
 #include "varlink.h"
+#include "varlink-unit.h"
 #include "verbs.h"
 #include "version.h"
 #include "virt.h"
@@ -1359,6 +1360,10 @@ static int prepare_reexecute(
         if (r < 0)
                 return log_error_errno(r, "Failed to disable O_CLOEXEC for serialization fds: %m");
 
+        /* The varlink connections have been passed on, hence don't send anything on them anymore while we
+         * tear down jobs and units */
+        varlink_unit_detach_all_clients(m);
+
         *ret_f = TAKE_PTR(f);
         *ret_fds = TAKE_PTR(fds);
 
@@ -1669,7 +1674,7 @@ static int bump_unix_max_dgram_qlen(void) {
         unsigned long v;
         int r;
 
-        /* Let's bump the net.unix.max_dgram_qlen sysctl. The kernel default of 16 is simply too low. We set
+        /* Let's bump the net.unix.max_dgram_qlen sysctl. The kernel default of 10 is simply too low. We set
          * the value really really early during boot, so that it is actually applied to all our sockets,
          * including the $NOTIFY_SOCKET one. */
 
@@ -3743,10 +3748,6 @@ static int run_systemd(int argc, char *argv[]) {
                 if (r < 0)
                         log_warning_errno(r, "Failed to redirect standard streams to /dev/null, ignoring: %m");
 
-                /* Load the kernel modules early. */
-                if (!skip_setup)
-                        (void) kmod_setup();
-
                 /* Mount /proc, /sys and friends, so that /proc/cmdline and /proc/$PID/fd is available. */
                 r = mount_setup(loaded_policy, skip_setup);
                 if (r < 0) {
@@ -3756,6 +3757,11 @@ static int run_systemd(int argc, char *argv[]) {
 
                 /* The efivarfs is now mounted, let's lock down the system token. */
                 lock_down_efi_variables();
+
+                /* Load the kernel modules early. This must be done after efivarfs is mounted, as some
+                 * conditions check EFI variables, e.g. efi_has_tpm2(). */
+                if (!skip_setup)
+                        (void) kmod_setup();
 
         } else {
                 /* Running as user instance */

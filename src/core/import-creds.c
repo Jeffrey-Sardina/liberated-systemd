@@ -705,14 +705,13 @@ static int import_credentials_smbios(ImportCredentialsContext *c) {
                 return 0;
 
         /* SMBIOS OEM strings are host-controlled. In a confidential VM we only accept them when the boot
-         * loader (sd-boot or sd-stub) measured the SMBIOS table including type 11, so that they are covered
-         * by the attestation evidence: under TDX the loader measures via the CC protocol into RTMR 0. The
-         * firmware's own SMBIOS measurement does not cover type 11, edk2's SmbiosMeasurementDxe filters it
-         * out before hashing. Direct kernel boots without a loader hence get no SMBIOS credential, vmspawn
-         * uses the initrd cpio there. Other CVM types have no measurement register for this. */
-        ConfidentialVirtualization cv = detect_confidential_virtualization();
-        if (cv > 0) {
-                if (cv != CONFIDENTIAL_VIRTUALIZATION_TDX)
+         * loader (sd-boot or sd-stub) measured the SMBIOS table including type 11 into a register that is
+         * covered by the attestation evidence, see detect_coco_trusted_runtime_measurement().
+         * The firmware's own SMBIOS measurement does not cover type 11, edk2's SmbiosMeasurementDxe filters
+         * it out before hashing. Direct kernel boots without a loader hence get no SMBIOS credentials
+         * either, vmspawn uses the initrd cpio there. */
+        if (detect_confidential_virtualization() > 0) {
+                if (!detect_coco_trusted_runtime_measurement())
                         return 0;
 
                 r = efi_measured_smbios(LOG_DEBUG);
@@ -940,6 +939,7 @@ static int setenv_notify_socket(void) {
 static int report_credentials_per_func(const char *title, int (*get_directory_func)(const char **ret)) {
         _cleanup_free_ DirectoryEntries *de = NULL;
         _cleanup_free_ char *ll = NULL;
+        size_t len = 0;
         const char *d = NULL;
         int r, c = 0;
 
@@ -962,7 +962,7 @@ static int report_credentials_per_func(const char *title, int (*get_directory_fu
                 if (!credential_name_valid(e->d_name))
                         continue;
 
-                if (!strextend_with_separator(&ll, ", ", e->d_name))
+                if (!strextend_full(&ll, &len, ", ", e->d_name))
                         return log_oom();
 
                 c++;

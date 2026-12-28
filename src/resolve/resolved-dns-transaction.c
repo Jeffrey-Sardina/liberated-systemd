@@ -26,13 +26,21 @@
 #include "resolved-link.h"
 #include "resolved-llmnr.h"
 #include "resolved-manager.h"
+#include "resolved-mdns.h"
 #include "resolved-socket-graveyard.h"
 #include "resolved-timeouts.h"
 #include "set.h"
+#include "socket-util.h"
 #include "string-table.h"
 #include "string-util.h"
 
 #define TRANSACTIONS_MAX 4096
+
+/* How many error queue entries to process per wakeup of an upstream UDP socket at most */
+#define ERROR_QUEUE_BATCH_MAX 64U
+
+/* How often to read an upstream UDP socket again per wakeup, if we got an ignorable pending socket error */
+#define PENDING_SOCKET_ERROR_RETRIES_MAX 8U
 
 static void dns_transaction_reset_answer(DnsTransaction *t) {
         assert(t);
@@ -491,8 +499,10 @@ static int dns_transaction_pick_server(DnsTransaction *t) {
 
         /* If we changed the server invalidate the feature level clamping, as the new server might have completely
          * different properties. */
-        if (server != t->server)
+        if (server != t->server) {
                 t->clamp_feature_level_servfail = _DNS_SERVER_FEATURE_LEVEL_INVALID;
+                t->clamp_feature_level_nxdomain = false;
+        }
 
         /* Use the server's possible feature level, clamped if that is requested. */
         t->current_feature_level = dns_server_possible_feature_level_clamped(server, &t->clamp_feature_level_servfail);
@@ -1088,6 +1098,14 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
         if (t->state != DNS_TRANSACTION_PENDING)
                 return;
 
+        /* The protocol specific checks below rely on the packet having been received via the transport
+         * of the transaction's own protocol, hence refuse anything else. */
+        if (p->protocol != t->scope->protocol)
+                return (void) log_debug("Received %s reply packet for %s transaction %" PRIu16 ", ignoring.",
+                                        dns_protocol_to_string(p->protocol),
+                                        dns_protocol_to_string(t->scope->protocol),
+                                        t->id);
+
         /* Increment the total failure counter only when it is the first attempt at querying and the upstream
          * server returns a failure response code. This ensures a more accurate count of the number of queries
          * that received a failure response code, as it doesn't consider retries. */
@@ -1250,8 +1268,26 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
 
                 (void) dns_packet_ede_rcode(p, &t->answer_ede_rcode, &t->answer_ede_msg);
 
+                /* An authoritative empty NXDOMAIN with OPT, but without a SOA record or EDE, received over
+                 * UDP at an EDNS0 level suggests the server cannot handle EDNS0. An EDE proves EDNS0 works,
+                 * and retrying without it would lose the information. Under strict DNSSEC the transaction
+                 * itself cannot drop DO and EDNS0 because validation would fail, so no retry is attempted
+                 * there. See https://github.com/systemd/systemd/issues/45276 for the report that motivated
+                 * this quirk. */
+                bool nxdomain_without_soa =
+                        dns_packet_rcode(p) == DNS_RCODE_NXDOMAIN &&
+                        DNS_PACKET_AA(p) &&
+                        p->opt &&
+                        dns_answer_isempty(p->answer) &&
+                        t->answer_ede_rcode < 0 &&
+                        DNS_SERVER_FEATURE_LEVEL_IS_EDNS0(t->current_feature_level) &&
+                        p->ipproto == IPPROTO_UDP &&
+                        t->scope->dnssec_mode != DNSSEC_YES &&
+                        !t->clamp_feature_level_nxdomain;
+
                 if (!t->bypass &&
-                    IN_SET(dns_packet_rcode(p), DNS_RCODE_FORMERR, DNS_RCODE_SERVFAIL, DNS_RCODE_NOTIMP)) {
+                    (IN_SET(dns_packet_rcode(p), DNS_RCODE_FORMERR, DNS_RCODE_SERVFAIL, DNS_RCODE_NOTIMP) ||
+                     nxdomain_without_soa)) {
                         /* If the server has replied with detailed error data, using a degraded feature set
                          * will likely not help anyone. Examine the detailed error to determine the best
                          * course of action. */
@@ -1312,6 +1348,10 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                                 break;
                         }
 
+                        /* Remember whether this clamp is due to an authoritative empty NXDOMAIN with OPT,
+                         * so that it is not made permanent on the server. */
+                        t->clamp_feature_level_nxdomain = nxdomain_without_soa;
+
                         /* SERVFAIL can happen for many reasons and may be transient.
                          * To avoid unnecessary downgrades retry once with the initial level.
                          * Check for clamp_feature_level_servfail having an invalid value as a sign that this is the
@@ -1324,12 +1364,30 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                                 log_debug("Server returned error %s, retrying transaction.",
                                           FORMAT_DNS_RCODE(dns_packet_rcode(p)));
                         } else {
-                                /* Reduce this feature level by one and try again. */
-                                t->clamp_feature_level_servfail = reduced;
+                                /* An earlier error-rcode clamp that is still in effect would be lost when
+                                 * the clamp below replaces it. Record the demotion it achieved first. */
+                                if (nxdomain_without_soa &&
+                                    dns_server_feature_level_is_valid(t->clamp_feature_level_servfail))
+                                        dns_server_packet_rcode_downgrade(
+                                                        t->server, t->clamp_feature_level_servfail);
 
-                                log_debug("Server returned error %s, retrying transaction with reduced feature level %s.",
-                                          FORMAT_DNS_RCODE(dns_packet_rcode(p)),
-                                          dns_server_feature_level_to_string(t->clamp_feature_level_servfail));
+                                /* Retry with a reduced feature level. An authoritative empty NXDOMAIN with OPT
+                                 * jumps straight to plain UDP, since clamp_feature_level_nxdomain prevents
+                                 * another NXDOMAIN-driven retry. Other retries remain possible. */
+                                t->clamp_feature_level_servfail =
+                                        nxdomain_without_soa ? DNS_SERVER_FEATURE_LEVEL_UDP : reduced;
+
+                                if (nxdomain_without_soa)
+                                        log_debug("Server returned empty authoritative NXDOMAIN with OPT, "
+                                                  "retrying transaction with reduced feature level %s.",
+                                                  dns_server_feature_level_to_string(
+                                                                  t->clamp_feature_level_servfail));
+                                else
+                                        log_debug("Server returned error %s, retrying transaction with reduced "
+                                                  "feature level %s.",
+                                                  FORMAT_DNS_RCODE(dns_packet_rcode(p)),
+                                                  dns_server_feature_level_to_string(
+                                                                  t->clamp_feature_level_servfail));
                         }
 
                         dns_transaction_retry(t, /* next_server= */ false /* use the same server */);
@@ -1366,11 +1424,14 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
         }
 
         if (t->server) {
-                /* Report that we successfully received a valid packet with a good rcode after we initially got a bad
-                 * rcode and subsequently downgraded the protocol */
+                /* Report a valid NOERROR or NXDOMAIN reply after a feature-level clamp.
+                 * A clamp caused by an authoritative empty NXDOMAIN with OPT is not made permanent:
+                 * an authoritative server behind a recursive upstream could otherwise pin it at plain UDP
+                 * for hours by answering such an NXDOMAIN once and NOERROR afterwards. */
 
                 if (IN_SET(dns_packet_rcode(p), DNS_RCODE_SUCCESS, DNS_RCODE_NXDOMAIN) &&
-                    dns_server_feature_level_is_valid(t->clamp_feature_level_servfail))
+                    dns_server_feature_level_is_valid(t->clamp_feature_level_servfail) &&
+                    !t->clamp_feature_level_nxdomain)
                         dns_server_packet_rcode_downgrade(t->server, t->clamp_feature_level_servfail);
 
                 /* Report that the OPT RR was missing */
@@ -1452,6 +1513,124 @@ fail:
         dns_transaction_complete_errno(t, r);
 }
 
+bool dns_icmp_error_is_ignorable(int error) {
+        /* Takes a negative errno. Errors the kernel reports on our connected upstream UDP sockets (since we
+         * enabled IP_RECVERR/IPV6_RECVERR on them) that we ignore, and instead keep waiting for the reply
+         * until the regular timeout hits. They are derived from ICMP messages, which are not authenticated
+         * in any way, and unlike the errors ERRNO_IS_DISCONNECT() covers we have no use for them:
+         *
+         * EMSGSIZE: "fragmentation needed" / "packet too big". Our queries are small, and we turned off path
+         *           MTU discovery on the socket anyway, hence this tells us nothing useful.
+         *
+         * EOPNOTSUPP: ICMP "source route failed". We do not use source routing. */
+
+        return IN_SET(error, -EMSGSIZE, -EOPNOTSUPP);
+}
+
+static bool dns_icmp_error_is_disconnect(int error) {
+        /* Takes a negative errno, like dns_icmp_error_is_ignorable(). ICMPv6 "administratively prohibited",
+         * "source address failed ingress/egress policy" and "reject route to destination" are reported as
+         * EACCES, while the corresponding ICMP codes for IPv4 are reported as EHOSTUNREACH/ENETUNREACH.
+         * Treat them the same way, i.e. try the next server right away. */
+
+        return ERRNO_IS_NEG_DISCONNECT(error) || error == -EACCES;
+}
+
+static int dns_transaction_process_error_queue(int fd) {
+        int r;
+
+        assert(fd >= 0);
+
+        /* Processes the errors queued on an upstream UDP socket one by one. As long as there is anything
+         * queued the socket remains in EPOLLERR state, hence we have to read them off, also those we ignore.
+         * Returns 0 if all can be ignored, or the first one that cannot as negative errno. */
+
+        for (unsigned n = 0; n < ERROR_QUEUE_BATCH_MAX; n++) {
+                int error;
+
+                r = socket_dequeue_error(fd, &error);
+                if (r == -ECHRNG) {
+                        /* The entry is gone either way, hence go on with the next one */
+                        log_debug_errno(r, "Dequeued error from DNS UDP socket with truncated control data, ignoring: %m");
+                        continue;
+                }
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to dequeue error from DNS UDP socket: %m");
+                if (r == 0)
+                        return 0;
+
+                if (error == 0)
+                        log_debug("Dequeued error without error code from DNS UDP socket, ignoring.");
+                else if (dns_icmp_error_is_ignorable(error))
+                        log_debug_errno(error, "Received ICMP error on DNS UDP socket, ignoring: %m");
+                else
+                        return error;
+        }
+
+        /* Don't hog the event loop. Whatever is still queued keeps the socket in EPOLLERR state, hence we'll
+         * get to it on the next iteration. */
+        return 0;
+}
+
+static int dns_transaction_process_socket_errors(int fd) {
+        int so_error, error, r;
+
+        assert(fd >= 0);
+
+        /* Processes the errors queued on an upstream UDP socket and the pending socket error, before we send
+         * another query on it. A pending socket error would otherwise be returned by the write() instead of
+         * sending anything, and there we cannot tell it apart from errors of our own. Returns 0 if all can
+         * be ignored, or the first one that cannot as negative errno. */
+
+        r = dns_transaction_process_error_queue(fd);
+        if (r < 0)
+                return r;
+
+        /* Reading SO_ERROR clears the pending socket error */
+        r = getsockopt_int(fd, SOL_SOCKET, SO_ERROR, &so_error);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to read pending socket error of DNS UDP socket: %m");
+
+        /* SO_ERROR reports a positive errno, turn it into a negative one, like everything else here */
+        error = -so_error;
+        if (error == 0)
+                return 0;
+        if (dns_icmp_error_is_ignorable(error)) {
+                log_debug_errno(error, "Got ICMP error as pending socket error on DNS UDP socket, ignoring: %m");
+                return 0;
+        }
+
+        return error;
+}
+
+static void dns_transaction_udp_connection_failed(DnsTransaction *t, int error) {
+        assert(t);
+        assert(dns_icmp_error_is_disconnect(error));
+
+        /* UDP connection failures get reported via ICMP and then are possibly delivered to us on the next
+         * recvmsg() or write(). Treat this like a lost packet. */
+
+        log_debug_errno(error, "Connection failure for DNS UDP packet: %m");
+        dns_server_packet_lost(t->server, IPPROTO_UDP, t->current_feature_level);
+
+        dns_transaction_close_connection(t, /* use_graveyard= */ false);
+}
+
+static int dns_transaction_handle_udp_error(DnsTransaction *t, int error) {
+        assert(t);
+        assert(error < 0);
+
+        if (dns_icmp_error_is_disconnect(error)) {
+                dns_transaction_udp_connection_failed(t, error);
+
+                if (dns_transaction_limited_retry(t)) /* Try a different server */
+                        return 0;
+        }
+
+        dns_transaction_complete_errno(t, error);
+        return 0;
+}
+
 static int on_dns_packet(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
         _cleanup_(dns_packet_unrefp) DnsPacket *p = NULL;
         DnsTransaction *t = ASSERT_PTR(userdata);
@@ -1459,26 +1638,30 @@ static int on_dns_packet(sd_event_source *s, int fd, uint32_t revents, void *use
 
         assert(t->scope);
 
-        r = manager_recv(t->scope->manager, fd, DNS_PROTOCOL_DNS, &p);
-        if (r < 0) {
-                if (ERRNO_IS_DISCONNECT(r)) {
-                        usec_t usec;
-
-                        /* UDP connection failures get reported via ICMP and then are possibly delivered to us on the
-                         * next recvmsg(). Treat this like a lost packet. */
-
-                        log_debug_errno(r, "Connection failure for DNS UDP packet: %m");
-                        assert_se(sd_event_now(t->scope->manager->event, CLOCK_BOOTTIME, &usec) >= 0);
-                        dns_server_packet_lost(t->server, IPPROTO_UDP, t->current_feature_level);
-
-                        dns_transaction_close_connection(t, /* use_graveyard= */ false);
-
-                        if (dns_transaction_limited_retry(t)) /* Try a different server */
-                                return 0;
-                }
-                dns_transaction_complete_errno(t, r);
-                return 0;
+        /* Process queued ICMP errors first, one by one, so that the ignorable ones don't mask the relevant
+         * ones, and vice versa. Reading the pending socket error, as manager_recv() does, only returns the
+         * most recent one, and leaves the queue as it is. */
+        if (FLAGS_SET(revents, EPOLLERR)) {
+                r = dns_transaction_process_error_queue(fd);
+                if (r < 0)
+                        return dns_transaction_handle_udp_error(t, r);
         }
+
+        for (unsigned n = 0;; n++) {
+                r = manager_recv(t->scope->manager, fd, DNS_PROTOCOL_DNS, &p);
+                if (!dns_icmp_error_is_ignorable(r))
+                        break;
+
+                /* The pending socket error can still be set here, from an error that arrived in the meantime,
+                 * or from what is left in the error queue after we processed a batch. Reading it cleared it,
+                 * hence try again: a reply queued behind it is only returned once no error is pending. Don't
+                 * try forever though, errors might keep coming in. */
+                log_debug_errno(r, "Got ICMP error as pending socket error on DNS UDP socket, ignoring: %m");
+                if (n >= PENDING_SOCKET_ERROR_RETRIES_MAX)
+                        return 0;
+        }
+        if (r < 0)
+                return dns_transaction_handle_udp_error(t, r);
         if (r == 0)
                 /* Spurious wakeup without any data */
                 return 0;
@@ -1547,6 +1730,14 @@ static int dns_transaction_emit_udp(DnsTransaction *t) {
 
                         (void) sd_event_source_set_description(t->dns_udp_event_source, "dns-transaction-udp");
                         t->dns_udp_fd = fd;
+                } else {
+                        /* We reuse the socket, make sure errors pending on it don't fail the write() */
+                        r = dns_transaction_process_socket_errors(t->dns_udp_fd);
+                        if (dns_icmp_error_is_disconnect(r))
+                                /* Our caller then tries the next server, on a new socket */
+                                dns_transaction_udp_connection_failed(t, r);
+                        if (r < 0)
+                                return r;
                 }
 
                 if (!t->bypass) {
@@ -1815,11 +2006,14 @@ static int dns_transaction_prepare(DnsTransaction *t, usec_t ts) {
                  * Serving stale data is a fallback for unicast DNS, where a retry means the configured
                  * server did not respond. The link-local protocols have no such server: a retry there
                  * means no peer answered, and for mDNS RFC 6762 treats TTL expiry as a presence signal.
-                 * Hence never serve stale data on those scopes. */
+                 * Hence never serve stale data on those scopes. The retry after an authoritative empty
+                 * NXDOMAIN with OPT also needs a fresh response, whether or not that response is genuine.
+                 * Stale data must not replace it. */
                 uint64_t query_flags = t->query_flags;
                 if (t->n_attempts == 1 ||
                     t->scope->protocol != DNS_PROTOCOL_DNS ||
-                    t->scope->manager->stale_retention_usec == 0)
+                    t->scope->manager->stale_retention_usec == 0 ||
+                    t->clamp_feature_level_nxdomain)
                         query_flags |= SD_RESOLVED_NO_STALE;
 
                 r = dns_cache_lookup(
@@ -1897,7 +2091,12 @@ static int dns_packet_append_zone(DnsPacket *p, DnsTransaction *t, DnsResourceKe
         return dns_packet_append_answer(p, answer, nscount);
 }
 
-static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set **ret_keys) {
+static int mdns_make_dummy_packet(
+                DnsTransaction *t,
+                size_t max_size,
+                DnsPacket **ret_packet,
+                Set **ret_keys) {
+
         _cleanup_(dns_packet_unrefp) DnsPacket *p = NULL;
         _cleanup_set_free_ Set *keys = NULL;
         bool add_known_answers = false;
@@ -1959,9 +2158,11 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
                                 return r;
 
                         r = dns_packet_append_zone(p, t, dns_transaction_key(other), /* nscount= */ NULL);
-                        if (r == -EMSGSIZE) {
+                        /* Leave the other transaction scheduled if its question and probe records
+                         * would push the first packet over the link MTU. Later questions may still fit. */
+                        if (r == -EMSGSIZE || (r >= 0 && p->size > max_size)) {
                                 dns_packet_truncate(p, saved_packet_size);
-                                break;
+                                continue;
                         }
                         if (r < 0)
                                 return r;
@@ -1994,13 +2195,6 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
 
         DNS_PACKET_HEADER(p)->qdcount = htobe16(qdcount);
 
-        /* Append known answers section if we're asking for any shared record */
-        if (add_known_answers) {
-                r = dns_cache_export_shared_to_packet(&t->scope->cache, p, ts, /* max_rr= */ 0);
-                if (r < 0)
-                        return r;
-        }
-
         *ret_packet = TAKE_PTR(p);
         *ret_keys = TAKE_PTR(keys);
         return add_known_answers;
@@ -2009,6 +2203,7 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
 static int dns_transaction_make_packet_mdns(DnsTransaction *t) {
         _cleanup_(dns_packet_unrefp) DnsPacket *p = NULL, *dummy = NULL;
         _cleanup_set_free_ Set *keys = NULL;
+        size_t max_size, fragmented_max;
         bool add_known_answers;
         DnsResourceKey *k;
         unsigned c;
@@ -2020,9 +2215,11 @@ static int dns_transaction_make_packet_mdns(DnsTransaction *t) {
         /* Discard any previously prepared packet, so we can start over and coalesce again */
         t->sent = dns_packet_unref(t->sent);
 
-        /* First, create a dummy packet to calculate the number of known answers to be appended in the first packet. */
+        mdns_announcement_max_sizes(t->scope->family, t->scope->link->mtu, &max_size, &fragmented_max);
+
+        /* First, create a dummy packet to measure the questions and authority records together. */
         for (;;) {
-                r = mdns_make_dummy_packet(t, &dummy, &keys);
+                r = mdns_make_dummy_packet(t, max_size, &dummy, &keys);
                 if (r == -EAGAIN)
                         continue;
                 if (r < 0)
@@ -2053,7 +2250,9 @@ static int dns_transaction_make_packet_mdns(DnsTransaction *t) {
 
                 assert_se(sd_event_now(t->scope->manager->event, CLOCK_BOOTTIME, &ts) >= 0);
 
-                r = dns_cache_export_shared_to_packet(&t->scope->cache, p, ts, be16toh(DNS_PACKET_HEADER(dummy)->ancount));
+                /* Reserve room for the authority section in the first packet only. */
+                r = dns_cache_export_shared_to_packet(&t->scope->cache, p, keys, ts,
+                                                      LESS_BY(dummy->size, p->size), max_size);
                 if (r < 0)
                         return r;
         }
@@ -3438,11 +3637,15 @@ static int dnssec_validate_records(
                                                           source,
                                                           rrsig->rrsig.signer,
                                                           &authenticated);
+                        if (r < 0)
+                                return r;
 
                         /* Unless the NSEC proof showed that the key really doesn't exist something is off. */
-                        if (r == 0)
+                        if (r == 0) {
+                                log_debug("Positive wildcard proof failed for %s: required NSEC/NSEC3 nonexistence proof could not be established.",
+                                          strna(dns_resource_record_to_string(rr)));
                                 result = DNSSEC_INVALID;
-                        else {
+                        } else {
                                 r = dns_answer_move_by_key(
                                                 validated,
                                                 &t->answer,

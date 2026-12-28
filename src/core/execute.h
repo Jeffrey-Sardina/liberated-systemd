@@ -596,6 +596,7 @@ void exec_context_dump(const ExecContext *c, FILE* f, const char *prefix);
 
 int exec_context_apply_environment(Unit *u, ExecContext *c, char **env, UnitWriteFlags flags);
 int exec_context_apply_set_credential(Unit *u, ExecContext *c, const char *id, const void *data, size_t size, bool encrypted, UnitWriteFlags flags, const char **reterr_message);
+int exec_context_apply_namespace_paths(Unit *u, ExecContext *c, const char *name, char **l, UnitWriteFlags flags);
 
 int exec_context_destroy_runtime_directory(const ExecContext *c, const char *runtime_prefix);
 int exec_context_destroy_mount_ns_dir(Unit *u);
@@ -648,7 +649,7 @@ int exec_context_has_vpicked_extensions(const ExecContext *context);
 
 void exec_status_start(ExecStatus *s, pid_t pid, const dual_timestamp *ts);
 void exec_status_exit(ExecStatus *s, const ExecContext *context, pid_t pid, int code, int status);
-void exec_status_handoff(ExecStatus *s, const struct ucred *ucred, const dual_timestamp *ts);
+void exec_status_handoff(ExecStatus *s, const PidRef *pidref, const dual_timestamp *ts);
 void exec_status_dump(const ExecStatus *s, FILE *f, const char *prefix);
 void exec_status_reset(ExecStatus *s);
 
@@ -680,6 +681,7 @@ bool exec_context_get_cpu_affinity_from_numa(const ExecContext *c);
 void exec_directory_done(ExecDirectory *d);
 int exec_directory_add(ExecDirectory *d, const char *path, const char *symlink, ExecDirectoryFlags flags);
 void exec_directory_sort(ExecDirectory *d);
+int exec_directory_open_nested(int parent_fd, const char *path, mode_t mode, bool *ret_existing);
 bool exec_directory_is_private(const ExecContext *context, ExecDirectoryType type);
 
 DECLARE_STRING_TABLE_LOOKUP_FROM_STRING(exec_clean_mask, ExecCleanMask);

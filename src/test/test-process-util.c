@@ -2,11 +2,14 @@
 
 #include <fcntl.h>
 #include <linux/oom.h>
+#include <linux/pidfd.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
+#include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/personality.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,6 +38,7 @@
 #include "rlimit-util.h"
 #include "rm-rf.h"
 #include "signal-util.h"
+#include "socket-util.h"
 #include "stdio-util.h"
 #include "string-util.h"
 #include "terminal-util.h"
@@ -117,6 +121,29 @@ TEST(pid_get_comm) {
                         test_pid_get_comm_one(1);
                 test_pid_get_comm_one(getpid());
         }
+}
+
+TEST(pidref_get_exe) {
+        _cleanup_(pidref_done) PidRef self = PIDREF_NULL, other = PIDREF_NULL;
+        _cleanup_free_ char *expected = NULL, *exe = NULL;
+
+        ASSERT_OK(pidref_set_self(&self));
+        ASSERT_OK(get_process_exe(/* pid= */ 0, &expected));
+        ASSERT_OK(pidref_get_exe(&self, &exe));
+        ASSERT_STREQ(exe, expected);
+        ASSERT_OK(pidref_get_exe(&self, /* ret= */ NULL));
+        ASSERT_ERROR(pidref_get_exe(&PIDREF_NULL, /* ret= */ NULL), ESRCH);
+        ASSERT_ERROR(pidref_get_exe(&(PidRef) { .pid = self.pid, .fd = -EREMOTE }, /* ret= */ NULL), EREMOTE);
+
+        /* Simulate PID reuse: /proc/PID/exe is readable, but the pidfd belongs to a different process. */
+        ASSERT_OK(pidref_set_parent(&other));
+        if (other.fd < 0 || other.pid == self.pid)
+                return (void) log_tests_skipped("No parent pidfd available");
+
+        other.pid = self.pid;
+        char *saved = exe;
+        ASSERT_ERROR(pidref_get_exe(&other, &exe), ESRCH);
+        ASSERT_PTR_EQ(exe, saved);
 }
 
 static void test_pid_get_cmdline_one(pid_t pid) {
@@ -654,6 +681,21 @@ TEST(pidref_safe_fork) {
                 ASSERT_NE(pid, getpid_cached());
 }
 
+TEST(pidref_wait_for_terminate_and_check) {
+        _cleanup_(pidref_done) PidRef child = PIDREF_NULL;
+        int r;
+
+        r = pidref_safe_fork("(test-signal)", FORK_RESET_SIGNALS|FORK_DEATHSIG_SIGTERM, &child);
+        ASSERT_OK(r);
+        if (r == 0) {
+                ASSERT_OK_ERRNO(raise(SIGTERM));
+                _exit(EXIT_FAILURE);
+        }
+
+        ASSERT_ERROR(pidref_wait_for_terminate_and_check("(test-signal)", &child, WAIT_LOG), EPROTO);
+        ASSERT_ERROR(pidref_wait_for_terminate_and_check("(test-signal)", &child, WAIT_LOG), ECHILD);
+}
+
 TEST(pid_to_ptr) {
         ASSERT_EQ(PTR_TO_PID(NULL), 0);
         ASSERT_NULL(PID_TO_PTR(/* pid= */ 0));
@@ -916,8 +958,8 @@ TEST(get_process_threads) {
                 pthread_t t, tt;
                 char x;
 
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, pfd));
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, ppfd));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, pfd));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, ppfd));
 
                 ASSERT_OK_EQ(get_process_threads(/* pid= */ 0), 1);
                 ASSERT_OK_ZERO_ERRNO(pthread_create(&t, NULL, &dummy_thread, FD_TO_PTR(pfd[0])));
@@ -1023,6 +1065,98 @@ TEST(pid_get_start_time) {
         log_info("child starttime: " USEC_FMT, start_time2);
 
         ASSERT_GE(start_time2, start_time);
+}
+
+static void test_pidref_get_credentials_one(const PidRef *pidref, const struct pidfd_info *expected) {
+        struct pidfd_info info;
+
+        ASSERT_OK(pidref_get_credentials(pidref, &info));
+        ASSERT_TRUE(FLAGS_SET(info.mask, PIDFD_INFO_CREDS));
+
+        log_info("PID " PID_FMT " (%s): uid=" UID_FMT "/" UID_FMT "/" UID_FMT "/" UID_FMT " gid=" GID_FMT "/" GID_FMT "/" GID_FMT "/" GID_FMT,
+                 pidref->pid, pidref->fd >= 0 ? "pidfd" : "procfs",
+                 info.ruid, info.euid, info.suid, info.fsuid,
+                 info.rgid, info.egid, info.sgid, info.fsgid);
+
+        ASSERT_EQ(info.ruid, expected->ruid);
+        ASSERT_EQ(info.euid, expected->euid);
+        ASSERT_EQ(info.suid, expected->suid);
+        ASSERT_EQ(info.fsuid, expected->fsuid);
+        ASSERT_EQ(info.rgid, expected->rgid);
+        ASSERT_EQ(info.egid, expected->egid);
+        ASSERT_EQ(info.sgid, expected->sgid);
+        ASSERT_EQ(info.fsgid, expected->fsgid);
+}
+
+TEST(pidref_get_credentials) {
+        _cleanup_(pidref_done) PidRef self = PIDREF_NULL;
+        uid_t ruid, euid, suid;
+        gid_t rgid, egid, sgid;
+
+        ASSERT_OK_ERRNO(getresuid(&ruid, &euid, &suid));
+        ASSERT_OK_ERRNO(getresgid(&rgid, &egid, &sgid));
+
+        struct pidfd_info expected = {
+                .ruid = ruid,
+                .euid = euid,
+                .suid = suid,
+                .fsuid = (uid_t) setfsuid(UID_INVALID), /* returns the current fsuid if called with an invalid UID */
+                .rgid = rgid,
+                .egid = egid,
+                .sgid = sgid,
+                .fsgid = (gid_t) setfsgid(GID_INVALID),
+        };
+
+        /* Via pidfd (if supported) */
+        ASSERT_OK(pidref_set_self(&self));
+        test_pidref_get_credentials_one(&self, &expected);
+
+        /* Via /proc/ */
+        test_pidref_get_credentials_one(&PIDREF_MAKE_FROM_PID(getpid_cached()), &expected);
+
+        ASSERT_ERROR(pidref_get_credentials(&PIDREF_NULL, &(struct pidfd_info) {}), ESRCH);
+
+        if (getuid() != 0)
+                return (void) log_tests_skipped("not root, skipping test with non-uniform credentials");
+
+        /* Now let's try a child with different real, effective and saved IDs */
+        pid_t parent = getpid_cached();
+        _cleanup_(pidref_done_sigkill_wait) PidRef child = PIDREF_NULL;
+        int r = ASSERT_OK(pidref_safe_fork("(creds)", FORK_RESET_SIGNALS|FORK_CLOSE_ALL_FDS|FORK_DEATHSIG_SIGKILL, &child));
+        if (r == 0) {
+                if (setresgid(1, 2, 3) < 0 || setresuid(4, 5, 6) < 0)
+                        _exit(EXIT_FAILURE);
+
+                /* The kernel resets the parent death signal when the effective UID changes, hence set it
+                 * again, so that we don't stay around if the parent dies. */
+                if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
+                        _exit(EXIT_FAILURE);
+                if (getppid() != parent) /* Parent died already? */
+                        _exit(EXIT_FAILURE);
+
+                (void) raise(SIGSTOP);
+                _exit(EXIT_SUCCESS);
+        }
+
+        siginfo_t si = {};
+        ASSERT_OK_ERRNO(waitid(P_PID, child.pid, &si, WEXITED|WSTOPPED));
+        if (si.si_code != CLD_STOPPED)
+                return (void) log_tests_skipped("cannot change credentials of child, skipping test with non-uniform credentials");
+
+        /* After setresuid()/setresgid() the filesystem IDs follow the effective IDs */
+        expected = (struct pidfd_info) {
+                .ruid = 4,
+                .euid = 5,
+                .suid = 6,
+                .fsuid = 5,
+                .rgid = 1,
+                .egid = 2,
+                .sgid = 3,
+                .fsgid = 2,
+        };
+
+        test_pidref_get_credentials_one(&child, &expected);
+        test_pidref_get_credentials_one(&PIDREF_MAKE_FROM_PID(child.pid), &expected);
 }
 
 TEST(pidref_from_same_root_fs) {

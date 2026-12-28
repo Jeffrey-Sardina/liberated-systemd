@@ -246,10 +246,7 @@ int device_set_syspath(sd_device *device, const char *_syspath, bool verify) {
                 /* Only operate on sysfs, i.e. refuse going down into /sys/fs/cgroup/ or similar places where
                  * things are not arranged as kobjects in kernel, and hence don't necessarily have
                  * kobject/attribute structure. */
-                r = secure_getenv_bool("SYSTEMD_DEVICE_VERIFY_SYSFS");
-                if (r < 0 && r != -ENXIO)
-                        log_debug_errno(r, "Failed to parse $SYSTEMD_DEVICE_VERIFY_SYSFS value: %m");
-                if (r != 0) {
+                if (secure_getenv_bool_default("SYSTEMD_DEVICE_VERIFY_SYSFS", /* default_value= */ true)) {
                         r = fd_is_fs_type(fd, SYSFS_MAGIC);
                         if (r < 0)
                                 return log_debug_errno(r, "sd-device: failed to check if syspath \"%s\" is backed by sysfs.", syspath);
@@ -674,7 +671,7 @@ int device_set_ifindex(sd_device *device, const char *name) {
 }
 
 static int mangle_devname(const char *p, char **ret) {
-        char *q;
+        _cleanup_free_ char *q = NULL;
 
         assert(p);
         assert(ret);
@@ -695,7 +692,10 @@ static int mangle_devname(const char *p, char **ret) {
         if (!q)
                 return -ENOMEM;
 
-        *ret = q;
+        if (!path_is_valid(q))
+                return -EINVAL;
+
+        *ret = TAKE_PTR(q);
         return 0;
 }
 
@@ -1728,12 +1728,13 @@ static int handle_db_line(sd_device *device, char key, const char *value) {
         case 'Q': /* Current tag */
                 return device_add_tag(device, value, key == 'Q');
 
-        case 'S': {
-                const char *path;
+        case 'S':
+                /* The database stores relative paths. device_add_devlink() prepends "/dev/". */
+                if (path_is_absolute(value))
+                        return -EINVAL;
 
-                path = strjoina("/dev/", value);
-                return device_add_devlink(device, path);
-        }
+                return device_add_devlink(device, value);
+
         case 'E':
                 return device_add_property_internal_from_string(device, value);
 
@@ -1828,7 +1829,7 @@ _public_ int sd_device_get_device_id(sd_device *device, const char **ret) {
 
 int device_read_db_internal_filename(sd_device *device, const char *filename) {
         _cleanup_free_ char *db = NULL;
-        const char *value;
+        const char *value = NULL; /* Avoid a false -Wmaybe-uninitialized warning */
         size_t db_len;
         char key = '\0';  /* Unnecessary initialization to appease gcc-12.0.0-0.4.fc36 */
         int r;
@@ -2866,12 +2867,13 @@ _public_ int sd_device_trigger_with_args(
         const char *j = strjoina(a, " ", SD_ID128_TO_UUID_STRING(u));
 
         _cleanup_free_ char *joined = NULL;
+        size_t len = SIZE_MAX;
         STRV_FOREACH_PAIR(k, v, args) {
                 if (!joined) {
                         joined = strjoin(j, " ", *k, "=", *v);
                         if (!joined)
                                 return -ENOMEM;
-                } else if (!strextend(&joined, " ", *k, "=", *v))
+                } else if (!strextend_full(&joined, &len, NULL, " ", *k, "=", *v))
                         return -ENOMEM;
         }
 

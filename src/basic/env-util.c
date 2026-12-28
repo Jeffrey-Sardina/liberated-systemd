@@ -15,6 +15,7 @@
 #include "string-util.h"
 #include "strv.h"
 #include "syslog-util.h"
+#include "time-util.h"
 #include "utf8.h"
 
 /* We follow bash for the character set. Different shells have different rules. */
@@ -709,7 +710,7 @@ int replace_env_full(
         const char *e, *word = format, *test_value = NULL; /* test_value is initialized to appease gcc */
         _cleanup_free_ char *s = NULL;
         char ***pu, ***pb;
-        size_t i, len = 0; /* len is initialized to appease gcc */
+        size_t i, n = 0, len = 0; /* len is initialized to appease gcc */
         int nest = 0, r;
 
         assert(format);
@@ -730,7 +731,7 @@ int replace_env_full(
 
                 case CURLY:
                         if (*e == '{') {
-                                if (!strextendn(&s, word, e-word-1))
+                                if (!strextendn_full(&s, &n, word, e-word-1))
                                         return -ENOMEM;
 
                                 word = e-1;
@@ -738,14 +739,14 @@ int replace_env_full(
                                 nest++;
 
                         } else if (*e == '$') {
-                                if (!strextendn(&s, word, e-word))
+                                if (!strextendn_full(&s, &n, word, e-word))
                                         return -ENOMEM;
 
                                 word = e+1;
                                 state = WORD;
 
                         } else if (FLAGS_SET(flags, REPLACE_ENV_ALLOW_BRACELESS) && strchr(VALID_BASH_ENV_NAME_CHARS, *e)) {
-                                if (!strextendn(&s, word, e-word-1))
+                                if (!strextendn_full(&s, &n, word, e-word-1))
                                         return -ENOMEM;
 
                                 word = e-1;
@@ -763,7 +764,7 @@ int replace_env_full(
                                 if (r < 0)
                                         return r;
 
-                                if (!strextend(&s, t))
+                                if (!strextend_full(&s, &n, NULL, t))
                                         return -ENOMEM;
 
                                 word = e+1;
@@ -835,7 +836,7 @@ int replace_env_full(
                                 if (r < 0)
                                         return r;
 
-                                if (!strextend(&s, t))
+                                if (!strextend_full(&s, &n, NULL, t))
                                         return -ENOMEM;
 
                                 word = e+1;
@@ -853,7 +854,7 @@ int replace_env_full(
                                 if (r < 0)
                                         return r;
 
-                                if (!strextend(&s, t))
+                                if (!strextend_full(&s, &n, NULL, t))
                                         return -ENOMEM;
 
                                 word = e--;
@@ -872,10 +873,10 @@ int replace_env_full(
                 if (r < 0)
                         return r;
 
-                if (!strextend(&s, t))
+                if (!strextend_full(&s, &n, NULL, t))
                         return -ENOMEM;
 
-        } else if (!strextendn(&s, word, e-word))
+        } else if (!strextendn_full(&s, &n, word, e-word))
                 return -ENOMEM;
 
         if (ret_unset_variables)
@@ -1010,6 +1011,38 @@ int secure_getenv_bool(const char *p) {
         return parse_boolean(e);
 }
 
+static bool getenv_bool_default_internal(char* (*getter)(const char *name), const char *p, bool default_value) {
+        const char *e;
+        int r;
+
+        assert(getter);
+        assert(p);
+
+        e = getter(p);
+        if (!e)
+                return default_value;
+
+        r = parse_boolean(e);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to parse $%s, ignoring: %m", p);
+                return default_value;
+        }
+
+        return r;
+}
+
+bool getenv_bool_default(const char *p, bool default_value) {
+        /* Like getenv_bool(), but returns the specified default if the environment variable is not set, or
+         * cannot be parsed. */
+        return getenv_bool_default_internal(getenv, p, default_value);
+}
+
+bool secure_getenv_bool_default(const char *p, bool default_value) {
+        /* Like secure_getenv_bool(), but returns the specified default if the environment variable is not
+         * set, or cannot be parsed. */
+        return getenv_bool_default_internal(secure_getenv, p, default_value);
+}
+
 int secure_getenv_uint64(const char *p, uint64_t *ret) {
         const char *e;
 
@@ -1020,6 +1053,17 @@ int secure_getenv_uint64(const char *p, uint64_t *ret) {
                 return -ENXIO;
 
         return safe_atou64(e, ret);
+}
+
+int secure_getenv_usec(const char *p, usec_t *ret) {
+        assert(p);
+        assert(ret);
+
+        const char *e = secure_getenv(p);
+        if (!e)
+                return -ENXIO;
+
+        return parse_sec(e, ret);
 }
 
 int set_unset_env(const char *name, const char *value, bool overwrite) {

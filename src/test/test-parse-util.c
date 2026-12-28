@@ -167,6 +167,10 @@ TEST(parse_size_iec) {
         ASSERT_ERROR(parse_size("12.5e3", 1024, &bytes), EINVAL);
 
         ASSERT_ERROR(parse_size("1024E", 1024, &bytes), ERANGE);
+        ASSERT_ERROR(parse_size("18446744073709551615.5K", 1024, &bytes), ERANGE);
+
+        ASSERT_OK_ZERO(parse_size("15.5E", 1024, &bytes));
+        ASSERT_EQ(bytes, 17870283321406128128ULL);
         ASSERT_ERROR(parse_size("-1", 1024, &bytes), ERANGE);
         ASSERT_ERROR(parse_size("-1024E", 1024, &bytes), ERANGE);
 
@@ -237,6 +241,7 @@ TEST(parse_size_si) {
         ASSERT_ERROR(parse_size("12.5e3", 1000, &bytes), EINVAL);
 
         ASSERT_ERROR(parse_size("1000E", 1000, &bytes), ERANGE);
+        ASSERT_ERROR(parse_size("18446744073709551615.5K", 1000, &bytes), ERANGE);
         ASSERT_ERROR(parse_size("-1", 1000, &bytes), ERANGE);
         ASSERT_ERROR(parse_size("-1000E", 1000, &bytes), ERANGE);
 
@@ -495,6 +500,7 @@ TEST(safe_atou16) {
         ASSERT_ERROR(safe_atou16("123456", &l), ERANGE);
         ASSERT_ERROR(safe_atou16("-1", &l), ERANGE);
         ASSERT_ERROR(safe_atou16("  -1", &l), ERANGE);
+        ASSERT_ERROR(safe_atou16("\v-1", &l), ERANGE);
         ASSERT_ERROR(safe_atou16("junk", &l), EINVAL);
         ASSERT_ERROR(safe_atou16("123x", &l), EINVAL);
         ASSERT_ERROR(safe_atou16("12.3", &l), EINVAL);
@@ -582,6 +588,10 @@ TEST(safe_atou64) {
         ASSERT_ERROR(safe_atou64("18446744073709551617", &l), ERANGE);
         ASSERT_ERROR(safe_atou64("-1", &l), ERANGE);
         ASSERT_ERROR(safe_atou64("  -1", &l), ERANGE);
+        ASSERT_ERROR(safe_atou64("\v-1", &l), ERANGE);
+        ASSERT_ERROR(safe_atou64("\f-1", &l), ERANGE);
+        ASSERT_ERROR(safe_atou64_full("\v5", SAFE_ATO_REFUSE_LEADING_WHITESPACE, &l), EINVAL);
+        ASSERT_ERROR(safe_atou64_full("\f5", SAFE_ATO_REFUSE_LEADING_WHITESPACE, &l), EINVAL);
         ASSERT_ERROR(safe_atou64("junk", &l), EINVAL);
         ASSERT_ERROR(safe_atou64("123x", &l), EINVAL);
         ASSERT_ERROR(safe_atou64("12.3", &l), EINVAL);

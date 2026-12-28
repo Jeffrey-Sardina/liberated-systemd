@@ -397,6 +397,7 @@ _public_ int sd_journal_add_disjunction(sd_journal *j) {
 
 static char *match_make_string(Match *m) {
         _cleanup_free_ char *p = NULL;
+        size_t len = SIZE_MAX;
         bool enclose = false;
 
         if (!m)
@@ -413,7 +414,7 @@ static char *match_make_string(Match *m) {
                         return NULL;
 
                 if (p) {
-                        if (!strextend(&p, m->type == MATCH_OR_TERM ? " OR " : " AND ", t))
+                        if (!strextend_full(&p, &len, NULL, m->type == MATCH_OR_TERM ? " OR " : " AND ", t))
                                 return NULL;
 
                         enclose = true;
@@ -2872,6 +2873,48 @@ _public_ int sd_journal_get_monotonic_usec(sd_journal *j, uint64_t *ret_monotoni
         return 0;
 }
 
+_public_ int sd_journal_get_boottime_usec(sd_journal *j, uint64_t *ret_boottime, sd_id128_t *ret_boot_id) {
+        JournalFile *f;
+        Object *o;
+        int r;
+
+        assert_return(j, -EINVAL);
+        assert_return(!journal_origin_changed(j), -ECHILD);
+
+        f = j->current_file;
+        if (!f)
+                return -EADDRNOTAVAIL;
+        if (f->current_offset <= 0)
+                return -EADDRNOTAVAIL;
+
+        r = journal_file_move_to_object(f, OBJECT_ENTRY, f->current_offset, &o);
+        if (r < 0)
+                return r;
+
+        if (!ret_boot_id) {
+                sd_id128_t id;
+
+                r = sd_id128_get_boot(&id);
+                if (r < 0)
+                        return r;
+
+                if (!sd_id128_equal(id, o->entry.boot_id))
+                        return -ESTALE;
+        }
+
+        uint64_t t;
+        r = journal_file_entry_boottime(f, o, &t);
+        if (r < 0)
+                return r;
+
+        if (ret_boottime)
+                *ret_boottime = t;
+        if (ret_boot_id)
+                *ret_boot_id = o->entry.boot_id;
+
+        return 0;
+}
+
 _public_ int sd_journal_get_seqnum(
                 sd_journal *j,
                 uint64_t *ret_seqnum,
@@ -3762,8 +3805,7 @@ _public_ int sd_journal_enumerate_fields(sd_journal *j, const char **ret) {
                 if (!GREEDY_REALLOC(j->fields_buffer, sz + 1))
                         return -ENOMEM;
 
-                memcpy(j->fields_buffer, name, sz);
-                j->fields_buffer[sz] = 0;
+                memcpy_suffix0(j->fields_buffer, name, sz);
 
                 if (!field_is_valid(j->fields_buffer))
                         return -EBADMSG;

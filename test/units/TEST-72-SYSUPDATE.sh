@@ -27,6 +27,9 @@ if [[ -x "$SYSUPDATED" ]]; then
     UPDATECTL="$(command -v updatectl || true)"
 fi
 
+# The varlink API is used below, don't rely on presets having enabled the socket.
+systemctl start systemd-sysupdate.socket
+
 # Loopback devices may not be supported. They are used because sfdisk cannot
 # change the sector size of a file, and we want to test both 512 and 4096 byte
 # sectors. If loopback devices are not supported, we can only test one sector
@@ -213,6 +216,8 @@ update_now() {
     # most updates in the test suite, so the test suite can be run to test both
     # modes. Some updates in the test suite need to be monolithic (e.g. when
     # repairing an installation), so that can be overridden via the local.
+    # The same modes are also tested via the Update() Varlink method, where
+    # the 'install' action corresponds to `update --offline`.
 
     if [[ "$checks" != "no-checks" ]]; then
         check_new_update_available "$client"
@@ -234,6 +239,14 @@ update_now() {
             # Gracefully fall back to sysupdate
             "$SYSUPDATE" --verify=no update
         fi
+    elif [[ "$update_type" == "varlink" ]]; then
+        varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"host"}}'
+    elif [[ "$update_type" == "varlink-split-offline" ]]; then
+        varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"host"},"action":"acquire"}'
+        varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"host"},"action":"install"}'
+    elif [[ "$update_type" == "varlink-split" ]]; then
+        varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"host"},"action":"acquire"}'
+        varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"host"}}'
     else
         exit 1
     fi
@@ -292,7 +305,7 @@ verify_object_fields() {
 
 for sector_size in "${SECTOR_SIZES[@]}"; do
 for client in sysupdate-cli varlink; do
-for update_type in monolithic split-offline split updatectl; do
+for update_type in monolithic split-offline split updatectl varlink varlink-split-offline varlink-split; do
     # Disk size of:
     # - 1MB for GPT
     # - 4 partitions of 2048 sectors each
@@ -713,7 +726,10 @@ EOF
     # don’t verify the other part of the block device as it’s in an indeterminate state
     (! update_now "$update_type" "$client" "no-checks") |& tee "$WORKDIR"/update_now-9
     cat "$WORKDIR"/update_now-9
-    grep "is already acquired and partially installed. Vacuum it to try installing again." "$WORKDIR"/update_now-9
+    if [[ "$update_type" != varlink* ]]; then
+        # Via Varlink the error is logged by the service, not by the client
+        grep "is already acquired and partially installed. Vacuum it to try installing again." "$WORKDIR"/update_now-9
+    fi
     "$SYSUPDATE" --offline vacuum |& grep "Removing old partial" >/dev/null
     verify_version_current "$blockdev" "$sector_size" v8 1
     # don’t verify the other part of the block device as it’s in an indeterminate state
@@ -893,9 +909,22 @@ mv "$CONFIGDIR" "$CONFIGDIR.backup"
 
 # By default we continue with the next component, hence a single iteration updates both
 action_reset
+# check-new --component-all reports both components, but no default installation
+"$SYSUPDATE" --component-all --verify=no check-new
+"$SYSUPDATE" --component-all --verify=no --json=short check-new | \
+    jq -e '. == [{"component":"act-a","available":"1"},{"component":"act-b","available":"1"}]' >/dev/null
+# Without a target CheckNew() sends one reply per component, and requires the 'more' flag
+[[ "$(varlinkctl call --more "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{}' | jq --seq -r '(.component // "<default>") + "=" + (.available // "-")' | tr '\n' ' ')" == "act-a=1 act-b=1 " ]]
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{}') |& \
+    grep org.varlink.service.ExpectedMore >/dev/null
 "$SYSUPDATE" --component-all --verify=no update
 cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
 cmp "$ACTIONDIR/source/act-b-1.bin" "$ACTIONDIR/target-b/act-b-1.bin"
+# Once everything is up-to-date, the full list is still reported, but without available versions
+(! "$SYSUPDATE" --component-all --verify=no check-new)
+(! "$SYSUPDATE" --component-all --verify=no --json=short check-new) | \
+    jq -e '. == [{"component":"act-a","available":null},{"component":"act-b","available":null}]' >/dev/null
+[[ "$(varlinkctl call --more "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{}' | jq --seq -r '(.component // "<default>") + "=" + (.available // "-")' | tr '\n' ' ')" == "act-a=- act-b=- " ]]
 
 # With SuccessAction=restart the iteration is finished after the first component got updated
 action_reset
@@ -933,9 +962,152 @@ printf '[Component]\nFailureAction=fail\n' >/run/sysupdate.act-a.component
 test ! -e "$ACTIONDIR/target-b/act-b-1.bin"
 grep -F "Failed to update component 'act-a', aborting" "$ACTIONDIR/log" >/dev/null
 
+# Runs the specified command while holding an OFD lock on the specified file, like flock(1) does for BSD
+# locks. The locked file descriptor is passed on to the command, hence the lock is held until the command
+# (and all of its children) exit.
+ofd_lock() {
+    python3 - "$@" <<'EOF'
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600)
+fcntl.fcntl(fd, fcntl.F_OFD_SETLKW, struct.pack('hhqqixxxx', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+os.set_inheritable(fd, True)
+os.execvp(sys.argv[2], sys.argv[2:])
+EOF
+}
+
+# Updates of the same component are serialized via a lock file in /run/, hence while the lock is held by
+# somebody else the update must wait.
+action_reset
+mkdir -p /run/systemd/sysupdate/lock
+(! ofd_lock /run/systemd/sysupdate/lock/component-act-a timeout 10 "$SYSUPDATE" --component=act-a --verify=no update) |& tee "$ACTIONDIR/log"
+grep -F "Component 'act-a' is currently being updated by another process, waiting." "$ACTIONDIR/log" >/dev/null
+test ! -e "$ACTIONDIR/target-a/act-a-1.bin"
+# … and so must vacuuming and cleaning up
+(! ofd_lock /run/systemd/sysupdate/lock/component-act-a timeout 10 "$SYSUPDATE" --component=act-a vacuum) |& tee "$ACTIONDIR/log"
+grep -F "Component 'act-a' is currently being updated by another process, waiting." "$ACTIONDIR/log" >/dev/null
+(! ofd_lock /run/systemd/sysupdate/lock/component-act-a timeout 10 "$SYSUPDATE" --component=act-a cleanup) |& tee "$ACTIONDIR/log"
+grep -F "Component 'act-a' is currently being updated by another process, waiting." "$ACTIONDIR/log" >/dev/null
+# … but other components are not affected
+ofd_lock /run/systemd/sysupdate/lock/component-act-a "$SYSUPDATE" --component=act-b --verify=no update
+cmp "$ACTIONDIR/source/act-b-1.bin" "$ACTIONDIR/target-b/act-b-1.bin"
+"$SYSUPDATE" --component=act-a --verify=no update
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+# The lock file is removed again when the lock is released
+test ! -e /run/systemd/sysupdate/lock/component-act-a
+
+# Test the Update() Varlink method. First without the 'more' flag, updating all components
+action_reset
+varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{}' | \
+    jq -e '.installed == true' >/dev/null
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+cmp "$ACTIONDIR/source/act-b-1.bin" "$ACTIONDIR/target-b/act-b-1.bin"
+# Nothing left to do now
+varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{}' | \
+    jq -e '.installed == false' >/dev/null
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"},"action":"acquire","loop":2}') |& \
+    grep org.varlink.service.InvalidParameter >/dev/null
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"doesnotexist"}}') |& \
+    grep io.systemd.SysUpdate.NoSuchTarget >/dev/null
+# An unknown version of an existing target is not reported as nonexistent target
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"},"version":"4711"}') >"$ACTIONDIR/err.txt" 2>&1
+(! grep io.systemd.SysUpdate.NoSuchTarget "$ACTIONDIR/err.txt" >/dev/null)
+rm "$ACTIONDIR/err.txt"
+# A disabled component is reported as such, both by Update() and CheckNew(), but is simply skipped if no
+# target is specified
+action_reset
+printf '[Component]\nEnabled=no\n' >/run/sysupdate.act-b.component
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-b"}}') |& \
+    grep io.systemd.SysUpdate.ComponentDisabled >/dev/null
+(! varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{"target":{"class":"component","name":"act-b"}}') |& \
+    grep io.systemd.SysUpdate.ComponentDisabled >/dev/null
+varlinkctl call --more "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{}' >"$ACTIONDIR/checknew.json"
+[[ "$(jq --seq -r '.component' <"$ACTIONDIR/checknew.json" | sort | tr '\n' ' ')" == "act-a " ]]
+varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{}' | \
+    jq -e '.installed == true' >/dev/null
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+test ! -e "$ACTIONDIR/target-b/act-b-1.bin"
+
+# With the 'more' flag progress is reported
+action_reset
+varlinkctl call --more --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"}}' >"$ACTIONDIR/more.json"
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+test ! -e "$ACTIONDIR/target-b/act-b-1.bin"
+[[ "$(jq --seq -r 'select(.phase != null and .iteration == 1) | .phase' <"$ACTIONDIR/more.json" | uniq | tr '\n' ' ')" == "preparing vacuuming acquiring installing notifying " ]]
+[[ "$(jq --seq -r 'select(.phase != null) | .component' <"$ACTIONDIR/more.json" | sort -u)" == "act-a" ]]
+[[ "$(jq --seq -r 'select(.phase == "acquiring") | .transfer' <"$ACTIONDIR/more.json" | sort -u)" == "01-act-a" ]]
+# Acquiring notifications carry the position of the transfer among all transfers of the version
+[[ "$(jq --seq -r 'select(.phase == "acquiring") | "\(.doneTransfers)/\(.totalTransfers)"' <"$ACTIONDIR/more.json" | sort -u)" == "0/1" ]]
+[[ "$(jq --seq -r 'select(.phase == "installing") | .version' <"$ACTIONDIR/more.json")" == "1" ]]
+[[ "$(jq --seq -r 'select(.phase == null) | .installed | tostring' <"$ACTIONDIR/more.json")" == "true" ]]
+# By default a single iteration is run
+[[ "$(jq --seq -r 'select(.phase != null) | .iteration | tostring' <"$ACTIONDIR/more.json" | sort -u)" == "1" ]]
+
+# With "loop", notifications carry the iteration they refer to. The second iteration finds nothing new, and
+# hence ends the loop.
+action_reset
+varlinkctl call --more --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"},"loop":16}' >"$ACTIONDIR/more.json"
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+[[ "$(jq --seq -r 'select(.phase != null) | .iteration | tostring' <"$ACTIONDIR/more.json" | uniq | tr '\n' ' ')" == "1 2 " ]]
+
+# Acquire and install separately
+action_reset
+varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"},"action":"acquire"}' | \
+    jq -e '.installed == false' >/dev/null
+test ! -e "$ACTIONDIR/target-a/act-a-1.bin"
+varlinkctl call --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"},"action":"install"}' | \
+    jq -e '.installed == true' >/dev/null
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+
+# If the component is locked by somebody else, the client is told that we are waiting for the lock, and the
+# update proceeds once the lock is released.
+action_reset
+mkdir -p /run/systemd/sysupdate/lock
+rm -f "$ACTIONDIR/locked"
+# shellcheck disable=SC2016
+ofd_lock /run/systemd/sysupdate/lock/component-act-a bash -c 'echo $$ >"$0" && exec sleep infinity' "$ACTIONDIR/locked" &
+holder=$!
+timeout 60 bash -c "until test -s '$ACTIONDIR/locked'; do sleep .5; done"
+varlinkctl call --more --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"}}' >"$ACTIONDIR/lock.json" &
+pid=$!
+timeout 60 bash -c "until grep -F waiting_for_lock '$ACTIONDIR/lock.json' >/dev/null; do sleep .5; done"
+test ! -e "$ACTIONDIR/target-a/act-a-1.bin"
+# Release the lock by killing the process holding it (which is not $holder, but its child)
+kill "$(<"$ACTIONDIR/locked")"
+wait "$holder" || :
+wait "$pid"
+cmp "$ACTIONDIR/source/act-a-1.bin" "$ACTIONDIR/target-a/act-a-1.bin"
+[[ "$(jq --seq -r 'select(.phase != null and .iteration == 1) | .phase' <"$ACTIONDIR/lock.json" | uniq | tr '\n' ' ')" == "waiting_for_lock preparing vacuuming acquiring installing notifying " ]]
+
+# The update must not be affected if the client disconnects while it is running. Make the update wait for
+# the component lock, disconnect the client in the meantime, and then release the lock.
+action_reset
+mkdir -p /run/systemd/sysupdate/lock
+rm -f "$ACTIONDIR/locked"
+# shellcheck disable=SC2016
+ofd_lock /run/systemd/sysupdate/lock/component-act-a bash -c 'echo $$ >"$0" && exec sleep infinity' "$ACTIONDIR/locked" &
+holder=$!
+timeout 60 bash -c "until test -s '$ACTIONDIR/locked'; do sleep .5; done"
+varlinkctl call --more --timeout=infinity "$VARLINK_SOCKET" io.systemd.SysUpdate.Update '{"target":{"class":"component","name":"act-a"}}' >"$ACTIONDIR/lock.json" &
+pid=$!
+timeout 60 bash -c "until grep -F waiting_for_lock '$ACTIONDIR/lock.json' >/dev/null; do sleep .5; done"
+kill "$pid"
+wait "$pid" || :
+# Release the lock by killing the process holding it (which is not $holder, but its child)
+kill "$(<"$ACTIONDIR/locked")"
+wait "$holder" || :
+timeout 60 bash -c "until cmp '$ACTIONDIR/source/act-a-1.bin' '$ACTIONDIR/target-a/act-a-1.bin' 2>/dev/null; do sleep .5; done"
+# The target file appears before the update is complete, hence also wait for the lock to be released before
+# removing everything below.
+timeout 60 bash -c "until test ! -e /run/systemd/sysupdate/lock/component-act-a; do sleep .5; done"
+
 rm -rf "$ACTIONDIR" /run/sysupdate.act-a.d /run/sysupdate.act-b.d \
     /run/sysupdate.act-a.component /run/sysupdate.act-b.component \
     /var/lib/systemd/sysupdate/installdb.act-a /var/lib/systemd/sysupdate/installdb.act-b
+# With neither a default installation nor any components there's nothing to check, which is reported as
+# error, rather than an empty reply (which would be indistinguishable from the default installation without
+# a new version available).
+(! varlinkctl call --more "$VARLINK_SOCKET" io.systemd.SysUpdate.CheckNew '{}') |& \
+    grep io.systemd.SysUpdate.NoSuchTarget >/dev/null
 mv "$CONFIGDIR.backup" "$CONFIGDIR"
 
 # Make sure the processing of compressed streams still handles uncompressed streams shorter than
@@ -965,37 +1137,107 @@ cmp "$WORKDIR/source/tiny-v1.bin" "$WORKDIR/blobs/tiny-v1.bin"
 [[ $(varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListFeatures '{"target":{"class":"host"}}' | jq -r '.features') == "[]" ]]
 
 # Test that definitions found through --root= are not prefixed twice.
-rm -rf "$WORKDIR/root-definitions"
-mkdir -p "$WORKDIR/root-definitions/etc/sysupdate.d" \
-         "$WORKDIR/root-definitions/etc" \
-         "$WORKDIR/root-definitions/source" \
-         "$WORKDIR/root-definitions/target"
-printf '%s\n' 'ID=repro' 'VERSION_ID=1' >"$WORKDIR/root-definitions/etc/os-release"
-cat >"$WORKDIR/root-definitions/etc/sysupdate.d/rootfeat.feature" <<EOF
+ROOTDIR="$WORKDIR/root-definitions"
+ROOT_TRANSFER="$ROOTDIR/etc/sysupdate.d/01-root.transfer"
+mkdir -p "$ROOTDIR/etc/sysupdate.d" "$ROOTDIR/source" "$ROOTDIR/store"
+ln -s /store "$ROOTDIR/target"
+printf '%s\n' 'ID=repro' 'VERSION_ID=1' >"$ROOTDIR/etc/os-release"
+cat >"$ROOTDIR/etc/sysupdate.d/rootfeat.feature" <<EOF
 [Feature]
 Description=Root Feature
 EOF
-cat >"$WORKDIR/root-definitions/etc/sysupdate.d/01-root.transfer" <<EOF
-[Transfer]
-
+root_transfer() {
+    local source_type="${1:?}" source_path="${2:?}" target_type="${3:?}" target_path="${4:?}" source_option="${5:-}"
+    cat >"$ROOT_TRANSFER" <<EOF
 [Source]
-Type=regular-file
-Path=/source
-MatchPattern=root-@v.bin
+Type=$source_type
+Path=$source_path
+MatchPattern=root-@v
+$source_option
 
 [Target]
-Type=regular-file
-Path=/target
-MatchPattern=root-@v.bin
-InstancesMax=2
+Type=$target_type
+Path=$target_path
+MatchPattern=root-@v
 EOF
-"$SYSUPDATE" \
-    --root="$WORKDIR/root-definitions" \
-    --verify=no \
-    --offline \
-    features rootfeat \
-    | grep -F "Root Feature" >/dev/null
-rm -rf "$WORKDIR/root-definitions"
+}
+root_transfer regular-file /source regular-file /target/nested
+cat >>"$ROOT_TRANSFER" <<EOF
+InstancesMax=2
+CurrentSymlink=current
+RemoveTemporary=no
+EOF
+"$SYSUPDATE" --root="$ROOTDIR" --verify=no --offline features rootfeat | grep -F "Root Feature" >/dev/null
+
+# Absolute symlinks resolve inside the root. An occupied staging name must not overwrite an installed file.
+printf 'first update\n' >"$ROOTDIR/source/root-1"
+"$SYSUPDATE" --root="$ROOTDIR" update
+[[ $(readlink "$ROOTDIR/store/nested/current") == root-1 ]]
+cmp "$ROOTDIR/source/root-1" "$ROOTDIR/store/nested/current"
+printf 'second update\n' >"$ROOTDIR/source/root-2"
+ln -s root-1 "$ROOTDIR/store/nested/.sysupdate.partial.root-2"
+(! "$SYSUPDATE" --root="$ROOTDIR" update) |& grep -F "Failed to open update destination for '$ROOTDIR/store/nested': File exists" >/dev/null
+cmp "$ROOTDIR/source/root-1" "$ROOTDIR/store/nested/root-1"
+rm "$ROOTDIR/store/nested/.sysupdate.partial.root-2"
+
+# Rename the destination while the helper is running. Both the write and publication must use the
+# original directory, not its replacement.
+cat >"$WORKDIR/move-and-import" <<'EOF'
+#!/bin/sh
+set -eu
+mv "$STORE/nested" "$STORE/moved"
+mkdir "$STORE/nested"
+exec /usr/lib/systemd/systemd-import "$@"
+EOF
+chmod +x "$WORKDIR/move-and-import"
+STORE="$ROOTDIR/store" SYSTEMD_IMPORT_PATH="$WORKDIR/move-and-import" "$SYSUPDATE" --root="$ROOTDIR" update
+cmp "$ROOTDIR/source/root-2" "$ROOTDIR/store/moved/root-2"
+cmp "$ROOTDIR/source/root-2" "$ROOTDIR/store/nested/current"
+test ! -e "$ROOTDIR/store/nested/root-2"
+
+# A directory supplied by the caller is a valid external source.
+mkdir -p "$WORKDIR/root-source/root-1"
+printf 'directory update\n' >"$WORKDIR/root-source/root-1/content"
+root_transfer directory / directory /target PathRelativeTo=explicit
+"$SYSUPDATE" --root="$ROOTDIR" --transfer-source="$WORKDIR/root-source" update
+cmp "$WORKDIR/root-source/root-1/content" "$ROOTDIR/store/root-1/content"
+
+root_reject_manifest() {
+    root_transfer "$@"
+    "$SYSUPDATE" --root="$ROOTDIR" --offline list
+    (! "$SYSUPDATE" --root="$ROOTDIR" --verify=no list) |& grep -F 'Only HTTP(S) transfer URLs are allowed with --root= or --image=, refusing manifest' >/dev/null
+}
+root_reject_manifest url-file file:///source regular-file /target
+root_reject_manifest url-file https://example.invalid/repo regular-file /target ManifestPath=file:///source/SHA256SUMS
+root_reject_manifest url-file 'provider:[/run/example.sock]/repo' regular-file /target
+"$SYSUPDATE" --root="$ROOTDIR" vacuum
+
+# A disabled transfer with a local URL must not prevent other transfers from discovering updates.
+mv "$ROOT_TRANSFER" "$ROOTDIR/etc/sysupdate.d/local-url.transfer"
+printf '\n[Transfer]\nFeatures=rootfeat\n' >>"$ROOTDIR/etc/sysupdate.d/local-url.transfer"
+root_transfer regular-file /source regular-file /target
+"$SYSUPDATE" --root="$ROOTDIR" disable-feature rootfeat
+"$SYSUPDATE" --root="$ROOTDIR" list 2
+rm "$ROOTDIR/etc/sysupdate.d/local-url.transfer"
+
+root_transfer regular-file /source partition /target
+(! "$SYSUPDATE" --root="$ROOTDIR" --offline list) |& grep -F 'Cannot use the backing device of a directory' >/dev/null
+
+# Update a regular disk image through one hard link and verify the partition label and payload through the other.
+truncate -s 4M "$ROOTDIR/disk.raw"
+sfdisk "$ROOTDIR/disk.raw" <<EOF
+label: gpt
+sector-size: 512
+
+start=2048, size=1024, type=linux, name=_empty
+start=4096, size=1024, type=linux, name=_empty
+EOF
+ln "$ROOTDIR/disk.raw" "$ROOTDIR/second-link.raw"
+root_transfer regular-file /source partition /second-link.raw
+"$SYSUPDATE" --root="$ROOTDIR" update
+[[ $(sfdisk --part-label "$ROOTDIR/disk.raw" 1) == root-2 ]]
+cmp -n "$(stat -c %s "$ROOTDIR/source/root-2")" "$ROOTDIR/source/root-2" "$ROOTDIR/disk.raw" 0 $((2048 * 512))
+rm -rf "$ROOTDIR"
 
 # Cleanup
 rm "$CONFIGDIR/01-tiny-url.transfer"
@@ -1340,6 +1582,75 @@ grep -x '8073 open hhauth-v1.bin - -' "$HH/requests.log" >/dev/null
 (! "$PULL" raw --verify=no --direct http://127.0.0.1:8072/loop/hhauth-v1.bin "$HH/pulled4.bin") |& \
     grep -F "Too many HTTP redirects" >/dev/null
 
+# With a local Path=, an HTTP manifest can still supply inline data or an explicit HTTP URL. Don't offer
+# newer versions that use the local Path= implicitly or through a relative "file" source.
+mkdir -p "$HH/root/etc/sysupdate.d"
+cat >"$HH/root/etc/sysupdate.d/01-root.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$HH/srv
+ManifestFormat=uapi16
+ManifestPath=http://127.0.0.1:8072/open/Uapi16Manifest
+MatchPattern=inline-@v.bin
+
+[Target]
+Type=regular-file
+Path=/target
+MatchPattern=inline-@v.bin
+EOF
+payload="$WORKDIR/uapi16/inline-v1.bin"
+cp "$payload" "$HH/srv/inline-v2.bin"
+{
+    printf '\036{"mediaType":"application/vnd.uapi.16.manifest"}\n'
+    printf '\036{"name":"inline-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s"},{"literal":"%s"}]}\n' \
+        "$(stat -c %s "$payload")" "$(sha256_of "$payload")" "$payload" "$(base64 -w0 "$payload")"
+    printf '\036{"name":"inline-v2.bin","size":%s,"sha256":"%s"}\n' \
+        "$(stat -c %s "$payload")" "$(sha256_of "$payload")"
+    printf '\036{"name":"inline-v3.bin","size":%s,"sha256":"%s","contents":[{"file":"inline-v2.bin"}]}\n' \
+        "$(stat -c %s "$payload")" "$(sha256_of "$payload")"
+    printf '\036{"mediaType":"application/vnd.uapi.16.trailer"}\n'
+} >"$HH/srv/Uapi16Manifest"
+"$SYSUPDATE" --root="$HH/root" --verify=no --json=short list | jq -e '.all == ["v1"]' >/dev/null
+[[ $("$SYSUPDATE" --root="$HH/root" --verify=no check-new) == v1 ]]
+"$SYSUPDATE" --root="$HH/root" --verify=no update &>"$HH/root-update.log"
+grep -F "Local URL 'file://$payload' for 'inline-v1.bin' is not allowed with --root= or --image=, ignoring source" "$HH/root-update.log" >/dev/null
+(! grep -F "Pulling 'file://$payload'" "$HH/root-update.log")
+cmp "$payload" "$HH/root/target/inline-v1.bin"
+
+# The pull helper gets both a headers fd and a separate pinned output fd for this rooted transfer.
+cp "$HH/Uapi16Manifest" "$HH/srv/Uapi16Manifest"
+sed -i 's/inline-@v/hhauth-@v/g' "$HH/root/etc/sysupdate.d/01-root.transfer"
+"$SYSUPDATE" --root="$HH/root" --verify=no update
+cmp "$HH/srv/hhauth-v1.bin" "$HH/root/target/hhauth-v1.bin"
+
+# An allowed manifest may be listed, but its implicit payload URL must be checked separately on acquire.
+# Discovery must filter it too: with both slots occupied, waiting until acquisition can evict an installed version.
+cp "$HH/srv/hhsame-v1.bin" "$HH/srv/hhsame-v3.bin"
+(cd "$HH/srv" && sha256sum hhsame-v3.bin >SHA256SUMS)
+printf 'installed v1\n' >"$HH/root/target/hhsame-v1.bin"
+printf 'installed v2\n' >"$HH/root/target/hhsame-v2.bin"
+cat >"$HH/root/etc/sysupdate.d/01-root.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$HH/srv
+ManifestPath=http://127.0.0.1:8072/open/SHA256SUMS
+MatchPattern=hhsame-@v.bin
+
+[Target]
+Type=regular-file
+Path=/target
+MatchPattern=hhsame-@v.bin
+InstancesMax=2
+EOF
+"$SYSUPDATE" --root="$HH/root" --verify=no --json=short list | jq -e '.all == ["v2", "v1"]' >/dev/null
+if output="$("$SYSUPDATE" --root="$HH/root" --verify=no --json=short check-new)"; then
+    exit 1
+fi
+[[ "$output" == '{"available":null}' ]]
+"$SYSUPDATE" --root="$HH/root" --verify=no update
+test -f "$HH/root/target/hhsame-v1.bin"
+test ! -e "$HH/root/target/hhsame-v3.bin"
+
 systemctl stop test-72-http-a.service test-72-http-b.service
 
 # UAPI.16 manifests carry their signature inline, which is verified against the certificates in the VOA
@@ -1641,6 +1952,12 @@ cleanup_new_version v1
 cleanup_new_version v2
 "$SYSUPDATE" --verify=no update
 
+# Failure to open the selected target must leave this installation and its database untouched, even
+# when updating all components.
+(! "$SYSUPDATE" --root="$WORKDIR/missing-root" --cleanup=yes update) |& \
+    grep -F "Failed to open root directory '$WORKDIR/missing-root'" >/dev/null
+(! "$SYSUPDATE" --image="$WORKDIR/missing.raw" --component-all --cleanup=yes update)
+
 # All four resources must be installed, and the directory resources must have
 # been synced over completely.
 test -f "$CLEANUP/target/alpha-v1.bin"
@@ -1717,6 +2034,19 @@ ln -s "$ROOT_CLEANUP_DB_VALUE" \
 "$SYSUPDATE" --root="$ROOT_CLEANUP_ROOT" --verify=no cleanup
 test -f "$ROOT_CLEANUP_ROOT/target/alpha-v1.bin"
 test -L "$ROOT_CLEANUP_ROOT/var/lib/systemd/sysupdate/installdb/$ROOT_CLEANUP_DB_KEY"
+
+# ENOENT while loading a transfer in an existing root is not an empty set of definitions either.
+printf '\n[Source]\nPathRelativeTo=explicit\n' >>"$ROOT_CLEANUP_ROOT/etc/sysupdate.d/01-alpha.transfer"
+(! "$SYSUPDATE" --root="$ROOT_CLEANUP_ROOT" --transfer-source="$ROOT_CLEANUP/missing-source" --cleanup=yes update) |& \
+    grep -F "Failed to open explicit transfer source '$ROOT_CLEANUP/missing-source'" >/dev/null
+test -f "$ROOT_CLEANUP_ROOT/target/alpha-v1.bin"
+test -L "$ROOT_CLEANUP_ROOT/var/lib/systemd/sysupdate/installdb/$ROOT_CLEANUP_DB_KEY"
+
+# Once the definition really is removed, update still cleans up the orphan inside the selected root.
+rm "$ROOT_CLEANUP_ROOT/etc/sysupdate.d/01-alpha.transfer"
+(! "$SYSUPDATE" --root="$ROOT_CLEANUP_ROOT" --cleanup=yes update) |& grep -F 'No transfer definitions found.' >/dev/null
+test ! -e "$ROOT_CLEANUP_ROOT/target/alpha-v1.bin"
+test ! -L "$ROOT_CLEANUP_ROOT/var/lib/systemd/sysupdate/installdb/$ROOT_CLEANUP_DB_KEY"
 
 rm -rf "$ROOT_CLEANUP"
 
@@ -2159,7 +2489,7 @@ gpg_has_working_merge_only() {
 }
 
 test_signature_verification() {
-    if ! command -v gpg >/dev/null; then
+    if ! command -v gpg >/dev/null || ! command -v gpg-agent >/dev/null; then
         echo "gpg not available, skipping signature verification test"
         return 0
     fi
@@ -2275,7 +2605,7 @@ restore_import_keyring() {
 }
 
 test_signature_keyring_overlay() (
-    if ! command -v gpg >/dev/null; then
+    if ! command -v gpg >/dev/null || ! command -v gpg-agent >/dev/null; then
         echo "gpg not available, skipping signature overlay test"
         exit 0
     fi
@@ -3033,6 +3363,12 @@ EOF
 "$SYSUPDATE" --root="$ROOT_FEATURE_ROOT" --component-all enable-feature --feature-all
 assert_dropin "$ROOT_FEATURE_ROOT$(feat_enable_dropin_default feata)" yes
 
+# Component enablement must also write inside the selected root, not the host configuration directory.
+printf '[Component]\nEnabled=no\n' >"$ROOT_FEATURE_ROOT/etc/sysupdate.root-only.component"
+"$SYSUPDATE" --root="$ROOT_FEATURE_ROOT" enable-component root-only
+assert_dropin "$ROOT_FEATURE_ROOT$(comp_enable_dropin root-only)" yes
+test ! -e "$(comp_enable_dropin root-only)"
+
 rm -rf "$ROOT_FEATURE"
 
 # ---------------------------------------------------------------------------
@@ -3491,7 +3827,7 @@ fi
 
 # With Verify=yes (the default) the provider must also serve the detached signature of the manifest.
 provider_resources_signed() {
-    if ! command -v gpg >/dev/null; then
+    if ! command -v gpg >/dev/null || ! command -v gpg-agent >/dev/null; then
         echo "gpg not available, skipping signed resource provider test"
         return 0
     fi

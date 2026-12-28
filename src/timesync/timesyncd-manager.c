@@ -463,13 +463,13 @@ static int manager_receive_response(sd_event_source *source, int fd, uint32_t re
                 return 0;
         }
 
-        m->missed_replies = 0;
-
         /* check the transmit request nonce was properly returned in the origin_time field */
         if (ntpmsg.origin_time.sec != m->request_nonce.sec || ntpmsg.origin_time.frac != m->request_nonce.frac) {
                 log_debug("Invalid reply; not our transmit time. Ignoring.");
                 return 0;
         }
+
+        m->missed_replies = 0;
 
         m->event_timeout = sd_event_source_unref(m->event_timeout);
 
@@ -653,9 +653,9 @@ static int manager_listen_setup(Manager *m) {
 
         addr.sa.sa_family = m->current_server_address->sockaddr.sa.sa_family;
 
-        m->server_socket = socket(addr.sa.sa_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        m->server_socket = xsocket(addr.sa.sa_family, SOCK_DGRAM, /* protocol= */ 0);
         if (m->server_socket < 0)
-                return -errno;
+                return m->server_socket;
 
         r = bind(m->server_socket, &addr.sa, m->current_server_address->socklen);
         if (r < 0)

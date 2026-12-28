@@ -31,6 +31,7 @@ DLSYM_PROTOTYPE(crypt_get_data_offset) = NULL;
 DLSYM_PROTOTYPE(crypt_get_device_name) = NULL;
 DLSYM_PROTOTYPE(crypt_get_dir) = NULL;
 DLSYM_PROTOTYPE(crypt_get_pbkdf_type_params) = NULL;
+DLSYM_PROTOTYPE(crypt_get_sector_size) = NULL;
 DLSYM_PROTOTYPE(crypt_get_type) = NULL;
 DLSYM_PROTOTYPE(crypt_get_uuid) = NULL;
 DLSYM_PROTOTYPE(crypt_get_verity_info) = NULL;
@@ -106,21 +107,20 @@ static void cryptsetup_log_glue(int level, const char *msg, void *usrptr) {
         log_full(level, "%s", msg);
 }
 
+static void cryptsetup_set_logging(struct crypt_device *cd) {
+        sym_crypt_set_log_callback(cd, cryptsetup_log_glue, /* usrptr= */ NULL);
+        sym_crypt_set_debug_level(DEBUG_LOGGING ? CRYPT_DEBUG_ALL : CRYPT_DEBUG_NONE);
+}
+
 void cryptsetup_enable_logging(struct crypt_device *cd) {
-        /* It's OK to call this with a NULL parameter, in which case libcryptsetup will set the default log
-         * function.
-         *
-         * Note that this is also called from dlopen_cryptsetup(), which we call here too. Sounds like an
-         * endless loop, but isn't because we break it via the check for 'cryptsetup_dl' early in
-         * dlopen_cryptsetup(). */
+        assert(cd);
 
         if (dlopen_cryptsetup(LOG_DEBUG) < 0)
                 return; /* If this fails, let's gracefully ignore the issue, this is just debug logging after
                          * all, and if this failed we already generated a debug log message that should help
                          * to track things down. */
 
-        sym_crypt_set_log_callback(cd, cryptsetup_log_glue, /* usrptr= */ NULL);
-        sym_crypt_set_debug_level(DEBUG_LOGGING ? CRYPT_DEBUG_ALL : CRYPT_DEBUG_NONE);
+        cryptsetup_set_logging(cd);
 }
 
 int cryptsetup_set_minimal_pbkdf(struct crypt_device *cd) {
@@ -277,7 +277,7 @@ int cryptsetup_get_volume_key_id(
 }
 #endif
 
-int dlopen_cryptsetup(int log_level) {
+int dlopen_cryptsetup_full(int log_level, bool set_logging) {
 #if HAVE_LIBCRYPTSETUP
         static void *cryptsetup_dl = NULL;
         int r;
@@ -305,6 +305,7 @@ int dlopen_cryptsetup(int log_level) {
                         DLSYM_ARG(crypt_get_device_name),
                         DLSYM_ARG(crypt_get_dir),
                         DLSYM_ARG(crypt_get_pbkdf_type_params),
+                        DLSYM_ARG(crypt_get_sector_size),
                         DLSYM_ARG(crypt_get_type),
                         DLSYM_ARG(crypt_get_uuid),
                         DLSYM_ARG(crypt_get_verity_info),
@@ -352,13 +353,6 @@ int dlopen_cryptsetup(int log_level) {
         DLSYM_OPTIONAL(cryptsetup_dl, crypt_set_keyring_to_link);
         DLSYM_OPTIONAL(cryptsetup_dl, crypt_token_set_external_path);
 
-        /* Redirect the default logging calls of libcryptsetup to our own logging infra. (Note that
-         * libcryptsetup also maintains per-"struct crypt_device" log functions, which we'll also set
-         * whenever allocating a "struct crypt_device" context. Why set both? To be defensive: maybe some
-         * other code loaded into this process also changes the global log functions of libcryptsetup, who
-         * knows? And if so, we still want our own objects to log via our own infra, at the very least.) */
-        cryptsetup_enable_logging(/* cd= */ NULL);
-
         const char *e = secure_getenv("SYSTEMD_CRYPTSETUP_TOKEN_PATH");
         if (e) {
                 r = sym_crypt_token_set_external_path(e);
@@ -367,6 +361,9 @@ int dlopen_cryptsetup(int log_level) {
                 else if (r < 0)
                         log_debug_errno(r, "Failed to set the libcryptsetup external token path to '%s', ignoring: %m", e);
         }
+
+        if (set_logging)
+                cryptsetup_set_logging(/* cd= */ NULL);
 
         return 1;
 #else
@@ -411,16 +408,24 @@ static int dispatch_token_keyslots(const char *name, sd_json_variant *variant, s
         return 0;
 }
 
+typedef struct CryptsetupTokenCommon {
+        const char *type;
+        CryptsetupTokenKeyslots keyslots;
+} CryptsetupTokenCommon;
+
+static void cryptsetup_token_common_done(CryptsetupTokenCommon *c) {
+        assert(c);
+
+        free(c->keyslots.keyslots);
+}
+
 int cryptsetup_token_parse_common(
                 sd_json_variant *v,
                 const char **ret_type,
                 int **ret_keyslots,
                 size_t *ret_n_keyslots) {
 
-        struct {
-                const char *type;
-                CryptsetupTokenKeyslots keyslots;
-        } p = {};
+        _cleanup_(cryptsetup_token_common_done) CryptsetupTokenCommon p = {};
         int r;
 
         static const sd_json_dispatch_field dispatch_table[] = {
@@ -435,10 +440,8 @@ int cryptsetup_token_parse_common(
          * spec, not by us. The returned type string is owned by the JSON variant. */
 
         r = sd_json_dispatch(v, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &p);
-        if (r < 0) {
-                free(p.keyslots.keyslots);
+        if (r < 0)
                 return r;
-        }
 
         if (ret_type)
                 *ret_type = p.type;
@@ -446,8 +449,6 @@ int cryptsetup_token_parse_common(
                 *ret_n_keyslots = p.keyslots.n_keyslots;
         if (ret_keyslots)
                 *ret_keyslots = TAKE_PTR(p.keyslots.keyslots);
-        else
-                free(p.keyslots.keyslots);
 
         return 0;
 }

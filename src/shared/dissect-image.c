@@ -543,12 +543,12 @@ static int partition_is_luks2_integrity(int part_fd, uint64_t offset, uint64_t s
         sd_json_variant *segments = NULL;
 
         static const sd_json_dispatch_field dispatch_table[] = {
-                { "segments", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, 0, 0 },
+                { "segments", SD_JSON_VARIANT_OBJECT, sd_json_dispatch_variant_noref, 0, 0 },
                 {}
         };
 
         r = sd_json_dispatch(v, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &segments);
-        if (r < 0 || !segments || !sd_json_variant_is_object(segments)) {
+        if (r < 0 || !segments) {
                 log_debug("LUKS JSON header lacks 'segments' information, assuming no integrity.");
                 return 0;
         }
@@ -839,7 +839,7 @@ static int acquire_sig_for_roothash(
         if (r == -ENOMEM)
                 return r;
         if (r < 0)
-                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Failed to parse signature JSON data: %s", STRERROR(r));
+                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Signature JSON data lacks a valid 'rootHash' or 'signature' field: %s", STRERROR(r));
         if (root_hash.iov_len < sizeof(sd_id128_t))
                 return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Root hash field is too short.");
 
@@ -2071,18 +2071,12 @@ static int verity_dm_name_base(const struct iovec *root_hash, char **ret) {
 
 #if HAVE_LIBCRYPTSETUP
 static bool verity_use_signature(const VeritySettings *verity, PartitionPolicyFlags policy_flags) {
-        int r;
-
         assert(verity);
 
         if (!iovec_is_set(&verity->root_hash_sig) || !FLAGS_SET(policy_flags, PARTITION_POLICY_SIGNED))
                 return false;
 
-        r = secure_getenv_bool("SYSTEMD_DISSECT_VERITY_SIGNATURE");
-        if (r < 0 && r != -ENXIO)
-                log_debug_errno(r, "Failed to parse $SYSTEMD_DISSECT_VERITY_SIGNATURE, ignoring: %m");
-
-        return r != 0;
+        return secure_getenv_bool_default("SYSTEMD_DISSECT_VERITY_SIGNATURE", /* default_value= */ true);
 }
 #endif
 
@@ -2539,7 +2533,8 @@ int partition_pick_mount_options(
          *
          * Firstly, we set MS_NODEV universally on all mounts, since we don't want to allow device nodes outside of /dev/.
          *
-         * On /var/tmp/ we'll also set MS_NOSUID, same as we set for /tmp/ on the host.
+         * On /var/tmp/ we'll use the same flags as for /tmp/ on the host, i.e. also set MS_NOSUID and
+         * MS_STRICTATIME.
          *
          * On the ESP and XBOOTLDR partitions we'll also disable symlinks, and execution. These file systems
          * are generally untrusted (i.e. not encrypted or authenticated), and typically VFAT hence we should
@@ -2565,7 +2560,7 @@ int partition_pick_mount_options(
                 break;
 
         case PARTITION_TMP:
-                flags |= MS_NOSUID;
+                flags |= TMP_MOUNT_FLAGS;
                 break;
 
         default:
@@ -2606,6 +2601,7 @@ int partition_pick_mount_options(
                                               FLAGS_SET(flags, MS_NODEV) ? "nodev" : "dev",
                                               FLAGS_SET(flags, MS_NOSUID) ? "nosuid" : "suid",
                                               FLAGS_SET(flags, MS_NOEXEC) ? "noexec" : "exec",
+                                              FLAGS_SET(flags, MS_STRICTATIME) ? "strictatime" : POINTER_MAX,
                                               FLAGS_SET(flags, MS_NOSYMFOLLOW) ? "nosymfollow" : NULL))
                         /* NB: we suppress 'symfollow' here, since it's the default, and old /bin/mount might not know it */
                         return -ENOMEM;
@@ -2645,26 +2641,14 @@ static int validate_partition_gpt(
                                 partition_designator_to_string(d),
                                 strna(partition_table_type_to_string(m->partition_table_type)));
 
-        r = validate_fields_check_gpt_label(f, p->label, LOG_DEBUG);
+        r = validate_fields_check_gpt_label(f, p->label);
         if (r < 0)
                 return r;
 
-        return validate_fields_check_gpt_type(f, &p->type_uuid, LOG_DEBUG);
+        return validate_fields_check_gpt_type(f, &p->type_uuid);
 }
 
-static bool validatefs_enabled(void) {
-        static int cached = -1;
-        int r;
-
-        if (cached >= 0)
-                return cached;
-
-        r = secure_getenv_bool("SYSTEMD_DISSECT_VALIDATEFS");
-        if (r < 0 && r != -ENXIO)
-                log_debug_errno(r, "Failed to parse $SYSTEMD_DISSECT_VALIDATEFS, ignoring: %m");
-
-        return (cached = r != 0);
-}
+DEFINE_PRIVATE_SECURE_GETENV_BOOL_CACHED(validatefs_enabled, "SYSTEMD_DISSECT_VALIDATEFS", true);
 
 static int validate_partition_xattrs(
                 const DissectedImage *m,
@@ -2688,6 +2672,9 @@ static int validate_partition_xattrs(
          * to. 'directory' shall be the path within the image the partition is mounted to, or NULL if not
          * known (in which case the default mount points of the partition designator are checked). */
 
+        /* The validate_fields_*() calls (including those in validate_partition_gpt()) log at LOG_ERR */
+        BLOCK_LOG_CLAMP(LOG_DEBUG);
+
         if (!validatefs_enabled()) {
                 log_debug("File system validation disabled via $SYSTEMD_DISSECT_VALIDATEFS, not validating %s partition.",
                           partition_designator_to_string(d));
@@ -2703,7 +2690,7 @@ static int validate_partition_xattrs(
         }
 
         _cleanup_(validate_fields_done) ValidateFields f = {};
-        r = validate_fields_read(fd, LOG_DEBUG, &f);
+        r = validate_fields_read(fd, &f);
         if (r == -ENOMEM)
                 return r;
         if (r < 0) {
@@ -2721,13 +2708,13 @@ static int validate_partition_xattrs(
                 directory = "/";
 
         if (directory)
-                r = validate_fields_check_mount_point(&f, /* root= */ NULL, directory, LOG_DEBUG);
+                r = validate_fields_check_mount_point(&f, /* root= */ NULL, directory);
         else {
                 /* We don't know yet where this will be mounted, hence accept any of the default mount
                  * points of the partition type */
                 r = -EPERM;
                 NULSTR_FOREACH(mp, partition_mountpoint_to_string(d)) {
-                        r = validate_fields_check_mount_point(&f, /* root= */ NULL, mp, LOG_DEBUG);
+                        r = validate_fields_check_mount_point(&f, /* root= */ NULL, mp);
                         if (r >= 0)
                                 break;
                 }
@@ -3765,6 +3752,7 @@ static int do_crypt_activate_verity(
 
 done:
         (void) pcrextend_verity_now(
+                        "verity",
                         name,
                         &verity->root_hash,
                         measure_signature ? &verity->root_hash_sig : NULL);
@@ -3773,21 +3761,16 @@ done:
 
 static usec_t verity_timeout(void) {
         usec_t t = 100 * USEC_PER_MSEC;
-        const char *e;
         int r;
 
         /* On slower machines, like non-KVM vm, setting up device may take a long time.
          * Let's make the timeout configurable. */
 
-        e = getenv("SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC");
-        if (!e)
-                return t;
-
-        r = parse_sec(e, &t);
-        if (r < 0)
+        r = secure_getenv_usec("SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC", &t);
+        if (r < 0 && r != -ENXIO)
                 log_debug_errno(r,
                                 "Failed to parse timeout specified in $SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC, "
-                                "using the default timeout (%s).",
+                                "using the default timeout (%s), ignoring: %m",
                                 FORMAT_TIMESPAN(t, USEC_PER_MSEC));
 
         return t;
@@ -4147,8 +4130,7 @@ int dissected_image_decrypt(
 
         /* The environment may only turn TPM2 unlocking off, never on: callers such as systemd-mountfsd
          * act on behalf of unprivileged clients and must not be talked into unsealing images for them. */
-        r = secure_getenv_bool("SYSTEMD_DISSECT_TPM2_UNLOCK");
-        if (r == 0)
+        if (!secure_getenv_bool_default("SYSTEMD_DISSECT_TPM2_UNLOCK", /* default_value= */ true))
                 flags &= ~DISSECT_IMAGE_TPM2_UNLOCK;
 
 #if HAVE_LIBCRYPTSETUP
@@ -4443,10 +4425,7 @@ int verity_settings_load(
         if (is_device_path(image))
                 return 0;
 
-        r = secure_getenv_bool("SYSTEMD_DISSECT_VERITY_SIDECAR");
-        if (r < 0 && r != -ENXIO)
-                log_debug_errno(r, "Failed to parse $SYSTEMD_DISSECT_VERITY_SIDECAR, ignoring: %m");
-        if (r == 0)
+        if (!secure_getenv_bool_default("SYSTEMD_DISSECT_VERITY_SIDECAR", /* default_value= */ true))
                 return 0;
 
         designator = verity->designator;
@@ -4661,10 +4640,7 @@ int dissected_image_load_verity_sig_partition(
         if (iovec_is_set(&verity->root_hash) && iovec_is_set(&verity->root_hash_sig)) /* Already loaded? */
                 return 0;
 
-        r = secure_getenv_bool("SYSTEMD_DISSECT_VERITY_EMBEDDED");
-        if (r < 0 && r != -ENXIO)
-                log_debug_errno(r, "Failed to parse $SYSTEMD_DISSECT_VERITY_EMBEDDED, ignoring: %m");
-        if (r == 0)
+        if (!secure_getenv_bool_default("SYSTEMD_DISSECT_VERITY_EMBEDDED", /* default_value= */ true))
                 return 0;
 
         PartitionDesignator dd = verity->designator;
@@ -4739,8 +4715,6 @@ int dissected_image_guess_verity_roothash(
                 DissectedImage *m,
                 VeritySettings *verity) {
 
-        int r;
-
         assert(m);
         assert(verity);
 
@@ -4755,10 +4729,7 @@ int dissected_image_guess_verity_roothash(
         if (iovec_is_set(&verity->root_hash)) /* Already loaded? */
                 return 0;
 
-        r = secure_getenv_bool("SYSTEMD_DISSECT_VERITY_GUESS");
-        if (r < 0 && r != -ENXIO)
-                log_debug_errno(r, "Failed to parse $SYSTEMD_DISSECT_VERITY_GUESS, ignoring: %m");
-        if (r == 0)
+        if (!secure_getenv_bool_default("SYSTEMD_DISSECT_VERITY_GUESS", /* default_value= */ true))
                 return 0;
 
         PartitionDesignator dd = verity->designator;
@@ -6167,8 +6138,9 @@ int mkdir_foreign_at_full(int parent_fd, const char *name, mode_t mode, XOpenFla
                 return log_debug_errno(userns_fd, "Failed to allocate user namespace mapping the foreign UID range: %m");
 
         _cleanup_close_pair_ int transfer_fds[2] = EBADF_PAIR;
-        if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, transfer_fds) < 0)
-                return log_debug_errno(errno, "Failed to create socket pair: %m");
+        r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD, transfer_fds);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to create socket pair: %m");
 
         _cleanup_close_pair_ int errno_pipe_fds[2] = EBADF_PAIR;
         if (pipe2(errno_pipe_fds, O_CLOEXEC|O_NONBLOCK) < 0)

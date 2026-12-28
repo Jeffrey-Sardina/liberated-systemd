@@ -21,6 +21,15 @@
 #   SOUND_FORM_FACTOR
 
 ###########################################################
+# AMD
+###########################################################
+# Audio of AMD processors and chipsets (vendor 0x1022) is usually not on PCI bus 0,
+# so it is not picked up by the general rule in 78-sound-card.rules.
+# AMD graphics cards use vendor 0x1002, so are not affected.
+pci:v00001022*bc04*
+ SOUND_FORM_FACTOR=internal
+
+###########################################################
 # Bestechnic (Edifier)
 ###########################################################
 # Edifier M60
@@ -51,8 +60,16 @@ usb:v03F0p098D*
 ###########################################################
 # Logitech
 ###########################################################
+# G325 LIGHTSPEED
+usb:v046Dp0B21*
+ SOUND_FORM_FACTOR=headset
+
 # PRO X 2 LIGHTSPEED
 usb:v046Dp0AF7*
+ SOUND_FORM_FACTOR=headset
+
+# PRO X3 LIGHTSPEED
+usb:v046Dp0B45*
  SOUND_FORM_FACTOR=headset
 
 ###########################################################

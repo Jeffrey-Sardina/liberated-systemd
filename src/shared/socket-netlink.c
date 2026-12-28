@@ -4,12 +4,14 @@
 #include <linux/unix_diag.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "sd-netlink.h"
 
 #include "alloc-util.h"
 #include "extract-word.h"
 #include "fd-util.h"
+#include "fs-util.h"
 #include "log.h"
 #include "namespace-util.h"
 #include "netlink-sock-diag.h"
@@ -177,11 +179,40 @@ bool socket_address_is_netlink(const SocketAddress *a, const char *s) {
         return socket_address_equal(a, &b);
 }
 
-int make_socket_fd(int log_level, const char* address, int type, int flags) {
+static int make_socket_fd_long_path(int log_level, const char *path, int type, XSocketFlags flags) {
+        int r;
+
+        assert(path);
+
+        _cleanup_close_ int fd = xsocket_full(AF_UNIX, type, /* protocol= */ 0, flags);
+        if (fd < 0)
+                return log_error_errno(fd, "Failed to create AF_UNIX socket: %m");
+
+        r = socket_bind_unix_path_label(fd, path, 0755, 0644);
+        if (r < 0)
+                return log_error_errno(r, "Failed to bind AF_UNIX socket to '%s': %m", path);
+
+        if (IN_SET(type, SOCK_STREAM, SOCK_SEQPACKET) && listen(fd, SOMAXCONN_DELUXE) < 0)
+                return log_error_errno(errno, "Failed to listen on '%s': %m", path);
+
+        /* touch() triggers an inotify event on the socket inode, so that a client that waits for the socket
+         * with inotify connects once the socket listens. */
+        (void) touch(path);
+
+        log_full(log_level, "Listening on %s", path);
+
+        return TAKE_FD(fd);
+}
+
+int make_socket_fd_full(int log_level, const char *address, int type, XSocketFlags flags) {
         SocketAddress a;
         int fd, r;
 
         r = socket_address_parse(&a, address);
+        /* socket_address_parse() fails with -ENAMETOOLONG for a file system path that doesn't fit into
+         * sun_path. SocketAddress can't store such a path, hence we bind it with bind_unix_path(). */
+        if (r == -ENAMETOOLONG)
+                return make_socket_fd_long_path(log_level, address, type, flags);
         if (r < 0)
                 return log_error_errno(r, "Failed to parse socket address \"%s\": %m", address);
 
@@ -189,7 +220,8 @@ int make_socket_fd(int log_level, const char* address, int type, int flags) {
 
         fd = socket_address_listen(
                         &a,
-                        type | flags,
+                        type,
+                        flags,
                         SOMAXCONN_DELUXE, SOCKET_ADDRESS_DEFAULT,
                         /* bind_to_device= */ NULL,
                         /* reuse_port= */ false,

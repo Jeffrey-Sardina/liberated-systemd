@@ -15,9 +15,11 @@ Before=sockets.target
 
 [Socket]
 ListenStream=/run/systemd/userdb/io.systemd.Multiplexer
-Symlinks=/run/systemd/userdb/io.systemd.NameServiceSwitch /run/systemd/userdb/io.systemd.DropIn /run/varlink/registry/io.systemd.UserDatabase
+Symlinks=/run/systemd/userdb/io.systemd.NameServiceSwitch /run/systemd/userdb/io.systemd.DropIn
+Symlinks=/run/varlink/registry/io.systemd.UserDatabase/io.systemd.Multiplexer /run/varlink/registry/io.systemd.UserDatabase/io.systemd.NameServiceSwitch /run/varlink/registry/io.systemd.UserDatabase/io.systemd.DropIn
 FileDescriptorName=varlink
 SocketMode=0666
+AcceptFileDescriptors=no
 RemoveOnStop=yes
 XAttrEntryPoint=user.varlink=entrypoint
 XAttrListen=user.varlink=listen

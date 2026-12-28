@@ -16,6 +16,7 @@
 #include "capability-list.h"
 #include "capability-util.h"
 #include "cgroup-setup.h"
+#include "chase.h"
 #include "coredump-util.h"
 #include "cpu-set-util.h"
 #include "creds-util.h"
@@ -58,6 +59,7 @@
 #include "securebits-util.h"
 #include "serialize.h"
 #include "set.h"
+#include "socket-util.h"
 #include "sort-util.h"
 #include "specifier.h"
 #include "string-table.h"
@@ -880,6 +882,70 @@ int exec_context_apply_set_credential(
         return 0;
 }
 
+int exec_context_apply_namespace_paths(
+                Unit *u,
+                ExecContext *c,
+                const char *name,
+                char **l,
+                UnitWriteFlags flags) {
+
+        char ***dirs;
+        int r;
+
+        assert(u);
+        assert(c);
+        assert(name);
+
+        STRV_FOREACH(p, l) {
+                char *i = *p;
+                size_t offset;
+
+                offset = i[0] == '-';
+                offset += i[offset] == '+';
+                if (!path_is_absolute(i + offset) || string_has_cc(i, /* ok= */ NULL))
+                        return -EINVAL;
+
+                path_simplify(i + offset);
+                if (!path_is_normalized(i + offset))
+                        return -EINVAL;
+        }
+
+        if (UNIT_WRITE_FLAGS_NOOP(flags))
+                return 0;
+
+        if (STR_IN_SET(name, "ReadWriteDirectories", "ReadWritePaths"))
+                dirs = &c->read_write_paths;
+        else if (STR_IN_SET(name, "ReadOnlyDirectories", "ReadOnlyPaths"))
+                dirs = &c->read_only_paths;
+        else if (streq(name, "ExecPaths"))
+                dirs = &c->exec_paths;
+        else if (streq(name, "NoExecPaths"))
+                dirs = &c->no_exec_paths;
+        else if (streq(name, "ExtensionDirectories"))
+                dirs = &c->extension_directories;
+        else {
+                assert(STR_IN_SET(name, "InaccessibleDirectories", "InaccessiblePaths"));
+                dirs = &c->inaccessible_paths;
+        }
+
+        if (strv_isempty(l)) {
+                *dirs = strv_free(*dirs);
+                unit_write_settingf(u, flags, name, "%s=", name);
+                return 0;
+        }
+
+        _cleanup_free_ char *joined = unit_concat_strv(l, UNIT_ESCAPE_SPECIFIERS|UNIT_ESCAPE_EXEC_SYNTAX);
+        if (!joined)
+                return -ENOMEM;
+
+        r = strv_extend_strv(dirs, l, /* filter_duplicates= */ true);
+        if (r < 0)
+                return r;
+
+        unit_write_settingf(u, flags, name, "%s=%s", name, joined);
+        return 0;
+}
+
 int exec_context_destroy_runtime_directory(const ExecContext *c, const char *runtime_prefix) {
         assert(c);
 
@@ -1318,7 +1384,7 @@ void exec_context_dump(const ExecContext *c, FILE* f, const char *prefix) {
                 _cleanup_free_ char *encoded = NULL;
                 ssize_t len;
                 len = base64mem(c->root_hash_sig.iov_base, c->root_hash_sig.iov_len, &encoded);
-                if (len)
+                if (len >= 0)
                         fprintf(f, "%sRootHashSignature: base64:%s\n", prefix, encoded);
         }
 
@@ -2299,14 +2365,14 @@ void exec_status_exit(ExecStatus *s, const ExecContext *context, pid_t pid, int 
                 (void) utmp_put_dead_process(context->utmp_id, pid, code, status);
 }
 
-void exec_status_handoff(ExecStatus *s, const struct ucred *ucred, const dual_timestamp *ts) {
+void exec_status_handoff(ExecStatus *s, const PidRef *pidref, const dual_timestamp *ts) {
         assert(s);
-        assert(ucred);
+        assert(pidref_is_set(pidref));
         assert(ts);
 
-        if (ucred->pid != s->pid)
+        if (pidref->pid != s->pid)
                 *s = (ExecStatus) {
-                        .pid = ucred->pid,
+                        .pid = pidref->pid,
                 };
 
         s->handoff_timestamp = *ts;
@@ -2719,17 +2785,26 @@ static int exec_shared_runtime_make(
                         return r;
         }
 
-        if (c->user_namespace_path)
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, userns_storage_socket) < 0)
-                        return -errno;
+        if (c->user_namespace_path) {
+                r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0,
+                                     XSOCKET_ACCEPT_FD, userns_storage_socket);
+                if (r < 0)
+                        return r;
+        }
 
-        if (exec_needs_network_namespace(c))
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, netns_storage_socket) < 0)
-                        return -errno;
+        if (exec_needs_network_namespace(c)) {
+                r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0,
+                                     XSOCKET_ACCEPT_FD, netns_storage_socket);
+                if (r < 0)
+                        return r;
+        }
 
-        if (exec_needs_ipc_namespace(c))
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, ipcns_storage_socket) < 0)
-                        return -errno;
+        if (exec_needs_ipc_namespace(c)) {
+                r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0,
+                                     XSOCKET_ACCEPT_FD, ipcns_storage_socket);
+                if (r < 0)
+                        return r;
+        }
 
         r = exec_shared_runtime_add(m, id, &tmp_dir, &var_tmp_dir, userns_storage_socket, netns_storage_socket, ipcns_storage_socket, ret);
         if (r < 0)
@@ -3107,8 +3182,10 @@ int exec_runtime_make(
                 if (r < 0)
                         return r;
 
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, ephemeral_storage_socket) < 0)
-                        return -errno;
+                r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0,
+                                     XSOCKET_ACCEPT_FD, ephemeral_storage_socket);
+                if (r < 0)
+                        return r;
         }
 
         rt = new(ExecRuntime, 1);
@@ -3309,6 +3386,36 @@ void exec_directory_sort(ExecDirectory *d) {
                                 d->items[i].flags |= EXEC_DIRECTORY_ONLY_CREATE;
                                 break;
                         }
+}
+
+int exec_directory_open_nested(int parent_fd, const char *path, mode_t mode, bool *ret_existing) {
+        _cleanup_free_ char *name = NULL;
+        _cleanup_close_ int pfd = -EBADF;
+        int r;
+
+        assert(parent_fd >= 0);
+        assert(path);
+        assert(ret_existing);
+
+        if (!path_is_safe(path))
+                return -EINVAL;
+
+        /* Pin the parent without following service-controlled links. Create the final directory
+         * separately: it has its own mode and the caller needs to know whether it already existed. */
+        pfd = chase_and_open_parent_at(parent_fd, parent_fd, path, CHASE_PROHIBIT_SYMLINKS|CHASE_MKDIR_0755_LABEL, &name);
+        if (pfd < 0)
+                return pfd;
+
+        r = mkdirat_label(pfd, name, mode, /* label_dir_fd= */ -EBADF, /* label_path= */ NULL, /* label_context= */ NULL);
+        if (r < 0 && r != -EEXIST)
+                return r;
+
+        int fd = xopenat(pfd, name, O_PATH|O_DIRECTORY|O_NOFOLLOW);
+        if (fd < 0)
+                return fd;
+
+        *ret_existing = r == -EEXIST;
+        return fd;
 }
 
 ExecCleanMask exec_clean_mask_from_string(const char *s) {

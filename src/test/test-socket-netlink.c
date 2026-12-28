@@ -2,17 +2,21 @@
 
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 
 #include "alloc-util.h"
 #include "fd-util.h"
 #include "format-util.h"
 #include "missing-network.h"
+#include "path-util.h"
 #include "process-util.h"
+#include "rm-rf.h"
 #include "socket-netlink.h"
 #include "socket-util.h"
 #include "stdio-util.h"
 #include "string-util.h"
 #include "tests.h"
+#include "tmpfile-util.h"
 
 static void test_socket_address_parse_one(const char *in, int ret, int family, const char *expected) {
         SocketAddress a;
@@ -390,7 +394,7 @@ TEST(netns_get_nsid) {
 
 TEST(af_unix_get_qlen) {
         int r;
-        _cleanup_close_ int unix_fd = ASSERT_FD(socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0));
+        _cleanup_close_ int unix_fd = ASSERT_FD(xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
         ASSERT_OK(socket_autobind(unix_fd, /* ret_name= */ NULL));
         ASSERT_OK_ERRNO(listen(unix_fd, 123));
 
@@ -401,7 +405,8 @@ TEST(af_unix_get_qlen) {
         ASSERT_OK(r);
         ASSERT_EQ(q, 0U);
 
-        _cleanup_close_ int conn_fd = ASSERT_FD(socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
+        _cleanup_close_ int conn_fd = ASSERT_FD(xsocket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK,
+                                                        /* protocol= */ 0));
         union sockaddr_union sa;
         socklen_t salen = sizeof(sa);
         ASSERT_OK_ERRNO(getsockname(unix_fd, &sa.sa, &salen));
@@ -410,7 +415,8 @@ TEST(af_unix_get_qlen) {
         ASSERT_OK(af_unix_get_qlen(unix_fd, &q));
         ASSERT_EQ(q, 1U);
 
-        _cleanup_close_ int conn2_fd = ASSERT_FD(socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
+        _cleanup_close_ int conn2_fd = ASSERT_FD(xsocket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK,
+                                                         /* protocol= */ 0));
         ASSERT_OK(connect(conn2_fd, &sa.sa, salen));
 
         ASSERT_OK(af_unix_get_qlen(unix_fd, &q));
@@ -426,9 +432,35 @@ TEST(make_socket_fd_cloexec) {
         xsprintf(address, "@test-socket-netlink-" PID_FMT, getpid_cached());
 
         /* SOCK_CLOEXEC is implied, whether requested or not */
-        _cleanup_close_ int fd = ASSERT_OK(make_socket_fd(LOG_DEBUG, address, SOCK_STREAM, /* flags= */ 0));
+        _cleanup_close_ int fd = ASSERT_OK(make_socket_fd(LOG_DEBUG, address, SOCK_STREAM));
         int fl = ASSERT_OK_ERRNO(fcntl(fd, F_GETFD));
         ASSERT_TRUE(FLAGS_SET(fl, FD_CLOEXEC));
+}
+
+TEST(make_socket_fd_long_path) {
+        /* make_socket_fd() must listen on a file system path that doesn't fit into sun_path. Create a
+         * directory whose path is longer than sun_path and call make_socket_fd() twice on a socket path in
+         * it. The second call must remove the socket inode of the first call. The socket inode must have mode
+         * 0644, and a connection with connect_unix_path() must reach the socket of the second call. */
+
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        ASSERT_OK(mkdtemp_malloc("/tmp/test-socket-netlink-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxXXXXXX", &t));
+
+        _cleanup_free_ char *path = path_join(t, "socket");
+        ASSERT_NOT_NULL(path);
+        ASSERT_GE(strlen(path), SUN_PATH_LEN);
+
+        safe_close(ASSERT_OK(make_socket_fd(LOG_DEBUG, path, SOCK_STREAM)));
+        _cleanup_close_ int fd = ASSERT_OK(make_socket_fd(LOG_DEBUG, path, SOCK_STREAM));
+
+        struct stat st;
+        ASSERT_OK_ERRNO(stat(path, &st));
+        ASSERT_TRUE(S_ISSOCK(st.st_mode));
+        ASSERT_EQ(st.st_mode & 0777, 0644u);
+
+        _cleanup_close_ int cfd = ASSERT_OK(xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_OK(connect_unix_path(cfd, AT_FDCWD, path));
+        safe_close(ASSERT_OK_ERRNO(accept4(fd, NULL, NULL, SOCK_CLOEXEC)));
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

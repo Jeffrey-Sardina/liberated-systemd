@@ -97,7 +97,7 @@ int varlink_server_deserialize_one(sd_varlink_server *s, const char *value, FDSe
 int varlink_server_serialize_connections(sd_varlink_server *s, const char *key, FILE *f, FDSet *fds) {
         _cleanup_(iovec_done_erase) struct iovec data = {};
         _cleanup_free_ char *value = NULL;
-        size_t n_conn_fds = 0;
+        size_t n_conn_fds = 0, len = SIZE_MAX;
         int *conn_fds = NULL, r;
 
         assert(key);
@@ -135,7 +135,7 @@ int varlink_server_serialize_connections(sd_varlink_server *s, const char *key, 
                 if (r < 0)
                         return varlink_server_log_errno(s, r, "Failed to add varlink connection fd to fd set: %m");
 
-                if (strextendf(&value, " %i", fd) < 0)
+                if (strextendf_full(&value, &len, " ", "%i", fd) < 0)
                         return log_oom_debug();
         }
 
@@ -226,6 +226,21 @@ int varlink_serialize_connection_id(sd_varlink *link, const char *key, FILE *f) 
                 return varlink_log_errno(link, r, "Failed to get varlink connection id: %m");
 
         return serialize_item(f, key, id);
+}
+
+void varlink_server_close_connections(sd_varlink_server *s) {
+        if (!s)
+                return;
+
+        /* Closes all connections of the server, for example after they have been serialized while the
+         * server itself stays around. sd_varlink_close() unlinks the connection from the server, and the
+         * disconnect callback might change the list arbitrarily, hence start from the beginning after each
+         * one. This cannot fail, which matters since the caller must not end up with both the original and
+         * the deserialized connection objects on the same sockets. */
+
+        while (s->connections)
+                /* Everything that is linked to a server is still open, hence this always unlinks it */
+                assert_se(sd_varlink_close(s->connections) > 0);
 }
 
 bool varlink_server_contains_socket(sd_varlink_server *s, const char *address) {

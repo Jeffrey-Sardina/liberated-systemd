@@ -18,6 +18,7 @@
 #include "all-units.h"
 #include "alloc-util.h"
 #include "architecture.h"
+#include "async-pool.h"
 #include "audit-fd.h"
 #include "boot-timestamps.h"
 #include "bpf-restrict-fs.h"
@@ -1105,9 +1106,9 @@ static int manager_setup_notify(Manager *m) {
                 m->notify_socket = mfree(m->notify_socket);
                 m->notify_event_source = sd_event_source_disable_unref(m->notify_event_source);
 
-                fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+                fd = xsocket_full(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0, XSOCKET_ACCEPT_FD);
                 if (fd < 0)
-                        return log_error_errno(errno, "Failed to allocate notification socket: %m");
+                        return log_error_errno(fd, "Failed to allocate notification socket: %m");
 
                 (void) fd_increase_rxbuf(fd, MANAGER_SOCKET_RCVBUF_SIZE);
 
@@ -1127,14 +1128,10 @@ static int manager_setup_notify(Manager *m) {
                 if (r < 0)
                         return log_error_errno(r, "Failed to bind notify fd to '%s': %m", m->notify_socket);
 
-                r = setsockopt_int(fd, SOL_SOCKET, SO_PASSCRED, /* value= */ true);
-                if (r < 0)
-                        return log_error_errno(r, "Failed to enable SO_PASSCRED for notify socket: %m");
-
                 // TODO: enforce SO_PASSPIDFD when our baseline of the kernel version is bumped to >= 6.5.
-                r = setsockopt_int(fd, SOL_SOCKET, SO_PASSPIDFD, /* value= */ true);
-                if (r < 0 && r != -ENOPROTOOPT)
-                        log_warning_errno(r, "Failed to enable SO_PASSPIDFD for notify socket, ignoring: %m");
+                r = socket_enable_passcred_passpidfd(fd);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to enable SO_PASSCRED/SO_PASSPIDFD for notify socket: %m");
 
                 m->notify_fd = TAKE_FD(fd);
 
@@ -1188,12 +1185,9 @@ static int manager_setup_user_lookup_fd(Manager *m) {
                 safe_close_pair(m->user_lookup_fds);
                 m->user_lookup_event_source = sd_event_source_disable_unref(m->user_lookup_event_source);
 
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, m->user_lookup_fds) < 0)
-                        return log_error_errno(errno, "Failed to allocate user lookup socket: %m");
-
-                r = setsockopt_int(m->user_lookup_fds[0], SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
-                if (r < 0 && !ERRNO_IS_NEG_NOT_SUPPORTED(r))
-                        log_warning_errno(r, "Failed to turn off SO_PASSRIGHTS on user lookup socket, ignoring: %m");
+                r = xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, m->user_lookup_fds);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to allocate user lookup socket: %m");
 
                 (void) fd_increase_rxbuf(m->user_lookup_fds[0], MANAGER_SOCKET_RCVBUF_SIZE);
         }
@@ -1227,19 +1221,16 @@ static int manager_setup_handoff_timestamp_fd(Manager *m) {
                 m->handoff_timestamp_event_source = sd_event_source_disable_unref(m->handoff_timestamp_event_source);
                 safe_close_pair(m->handoff_timestamp_fds);
 
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, m->handoff_timestamp_fds) < 0)
-                        return log_error_errno(errno, "Failed to allocate handoff timestamp socket: %m");
+                r = xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, m->handoff_timestamp_fds);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to allocate handoff timestamp socket: %m");
 
                 /* Make sure children never have to block */
                 (void) fd_increase_rxbuf(m->handoff_timestamp_fds[0], MANAGER_SOCKET_RCVBUF_SIZE);
 
-                r = setsockopt_int(m->handoff_timestamp_fds[0], SOL_SOCKET, SO_PASSCRED, /* value= */ true);
+                r = socket_enable_passcred_passpidfd(m->handoff_timestamp_fds[0]);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to enable SO_PASSCRED on handoff timestamp socket: %m");
-
-                r = setsockopt_int(m->handoff_timestamp_fds[0], SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
-                if (r < 0 && !ERRNO_IS_NEG_NOT_SUPPORTED(r))
-                        log_warning_errno(r, "Failed to turn off SO_PASSRIGHTS on handoff timestamp socket, ignoring: %m");
+                        return log_error_errno(r, "Failed to enable SO_PASSCRED/SO_PASSPIDFD on handoff timestamp socket: %m");
 
                 /* Mark the receiving socket as O_NONBLOCK (but leave sending side as-is) */
                 r = fd_nonblock(m->handoff_timestamp_fds[0], /* nonblock= */ true);
@@ -1274,21 +1265,17 @@ static int manager_setup_pidref_transport_fd(Manager *m) {
                 m->pidref_event_source = sd_event_source_disable_unref(m->pidref_event_source);
                 safe_close_pair(m->pidref_transport_fds);
 
-                if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, m->pidref_transport_fds) < 0)
-                        return log_error_errno(errno, "Failed to allocate pidref socket: %m");
+                r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0,
+                                     XSOCKET_ACCEPT_FD0, m->pidref_transport_fds);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to allocate pidref socket: %m");
 
                 /* Make sure children never have to block */
                 (void) fd_increase_rxbuf(m->pidref_transport_fds[0], MANAGER_SOCKET_RCVBUF_SIZE);
 
-                r = setsockopt_int(m->pidref_transport_fds[0], SOL_SOCKET, SO_PASSCRED, /* value= */ true);
+                r = socket_enable_passcred_passpidfd(m->pidref_transport_fds[0]);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to enable SO_PASSCRED for pidref socket: %m");
-
-                r = setsockopt_int(m->pidref_transport_fds[0], SOL_SOCKET, SO_PASSPIDFD, /* value= */ true);
-                if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
-                        log_debug_errno(r, "SO_PASSPIDFD is not supported for pidref socket, ignoring.");
-                else if (r < 0)
-                        log_warning_errno(r, "Failed to enable SO_PASSPIDFD for pidref socket, ignoring: %m");
+                        return log_error_errno(r, "Failed to enable SO_PASSCRED/SO_PASSPIDFD for pidref socket: %m");
 
                 /* Mark the receiving socket as O_NONBLOCK (but leave sending side as-is) */
                 r = fd_nonblock(m->pidref_transport_fds[0], /* nonblock= */ true);
@@ -1795,6 +1782,10 @@ Manager* manager_free(Manager *m) {
 
         manager_close_idle_pipe(m);
 
+        /* Units and jobs are gone, nothing submits to the pool anymore. */
+        assert(default_async_pool == m->async_pool);
+        m->async_pool = async_pool_free(m->async_pool);
+
         sd_event_unref(m->event);
 
         free(m->notify_socket);
@@ -1811,6 +1802,7 @@ Manager* manager_free(Manager *m) {
 
         sd_bus_track_unref(m->subscribed);
         strv_free(m->subscribed_as_strv);
+        bus_job_free_held_removed_signals(m);
 
         unit_defaults_done(&m->defaults);
 
@@ -1903,7 +1895,14 @@ static void manager_coldplug(Manager *m) {
                         log_warning_errno(r, "We couldn't coldplug %s, proceeding anyway: %m", u->id);
         }
 
-        varlink_job_flush_stashed_clients(m);
+        /* Everything that references varlink connections with pending method calls has been deserialized
+         * and coldplugged now (jobs pick up their connections in job_coldplug()). Disconnect whatever is
+         * left, so that the clients don't wait for replies that never come. */
+        manager_varlink_disconnect_unclaimed(m);
+
+        /* Units loaded before the subscription of systemd-oomd was picked up again didn't send their
+         * updates, hence send everything again */
+        manager_varlink_resend_managed_oom(m);
 }
 
 static void manager_catchup(Manager *m) {
@@ -2169,10 +2168,36 @@ static int manager_make_runtime_dir(Manager *m) {
         return 0;
 }
 
+static void manager_setup_async_pool(Manager *m) {
+        AsyncPoolTunables tunables = ASYNC_POOL_TUNABLES_DEFAULT;
+        int r;
+
+        assert(m);
+
+        /* User managers are small enough for a clone per close. */
+        if (MANAGER_IS_TEST_RUN(m) || !MANAGER_IS_SYSTEM(m) || m->async_pool)
+                return;
+
+        /* Run before the SIGCHLD handler, which reaps the workers, too. */
+        tunables.worker_priority = EVENT_PRIORITY_PIDREF;
+
+        r = async_pool_new_full(m->event, &tunables, &m->async_pool);
+        if (r < 0) {
+                log_full_errno(ERRNO_IS_NEG_NOT_SUPPORTED(r) ? LOG_DEBUG : LOG_WARNING, r,
+                               "Failed to set up worker pool for closing file descriptors, ignoring: %m");
+                return;
+        }
+
+        default_async_pool = m->async_pool;
+}
+
 int manager_startup(Manager *m, FILE *serialization, FDSet *fds, Hashmap *named_listen_fds, const char *root) {
         int r;
 
         assert(m);
+
+        /* Do this first: the smaller we are, the cheaper the workers. */
+        manager_setup_async_pool(m);
 
         r = manager_make_runtime_dir(m);
         if (r < 0)
@@ -3120,7 +3145,18 @@ static int manager_dispatch_notify_fd(sd_event_source *source, int fd, uint32_t 
         }
 
         _cleanup_strv_free_ char **tags = NULL;
-        r = notify_recv_with_fds_strv(m->notify_fd, &tags, &ucred, &pidref, &fds);
+        /* A sender might have been reaped already by the time we process its message, if it is not our
+         * child (e.g. a main process announced via MAINPID= and reaped by its own parent), or the kernel
+         * might not have been able to allocate a pidfd for it (e.g. because we ran out of fds): accept a
+         * PID-only PidRef in that case, so that we can still match it against the PIDs we watch, and don't
+         * lose READY=1/STOPPING=1 and similar messages. */
+        r = notify_recv_with_fds_strv(
+                        m->notify_fd,
+                        CMSG_PIDREF_ALLOW_PID_ONLY,
+                        &tags,
+                        &ucred,
+                        &pidref,
+                        &fds);
         if (r == -EAGAIN)
                 return 0;
         if (r < 0)
@@ -3988,6 +4024,9 @@ int manager_reload(Manager *m) {
         /* 💀 This is the point of no return, from here on there is no way back. 💀 */
         reloading = NULL;
 
+        /* The varlink connections are passed on via the serialization, and picked up again below */
+        varlink_unit_detach_all_clients(m);
+
         /* Bump before sending the Reloading signal, so any client that reads
          * ReloadCount in response to that signal observes the new value. */
         m->reload_count = saturate_add(m->reload_count, 1, UINT64_MAX);
@@ -3999,6 +4038,10 @@ int manager_reload(Manager *m) {
          * it. */
 
         manager_clear_jobs_and_units(m);
+
+        /* Only now, so that the disconnect callback doesn't have to look through all jobs and units */
+        manager_varlink_close_connections(m);
+
         lookup_paths_flush_generator(&m->lookup_paths);
         exec_shared_runtime_vacuum(m);
         dynamic_user_vacuum(m, /* close_user= */ false);
@@ -5249,7 +5292,7 @@ static int manager_dispatch_user_lookup_fd(sd_event_source *source, int fd, uint
 static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd, uint32_t revents, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
         usec_t ts[2] = {};
-        CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(struct ucred))) control;
+        CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int))) control;
         struct msghdr msghdr = {
                 .msg_iov = &IOVEC_MAKE(ts, sizeof(ts)),
                 .msg_iovlen = 1,
@@ -5257,6 +5300,7 @@ static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd
                 .msg_controllen = sizeof(control),
         };
         ssize_t n;
+        int r;
 
         assert(source);
 
@@ -5274,6 +5318,12 @@ static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd
         if (n < 0)
                 return log_error_errno(n, "Failed to receive handoff timestamp message: %m");
 
+        /* On success this takes the pidfd out of the message (if there is one), hence do this before
+         * cmsg_close_all(), which then closes any remaining fds (we turned off SO_PASSRIGHTS, but that's
+         * not supported on older kernels). */
+        _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL;
+        r = cmsg_get_pidref(&msghdr, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL);
+
         cmsg_close_all(&msghdr);
 
         if (n != sizeof(ts)) {
@@ -5281,22 +5331,26 @@ static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd
                 return 0;
         }
 
-        struct ucred *ucred = CMSG_FIND_DATA(&msghdr, SOL_SOCKET, SCM_CREDENTIALS, struct ucred);
-        if (!ucred || !pid_is_valid(ucred->pid)) {
-                log_warning("Received handoff timestamp message without valid credentials. Ignoring.");
+        if (r == -ENODATA) {
+                log_warning_errno(r, "Received handoff timestamp message without valid credentials. Ignoring.");
+                return 0;
+        }
+        if (r < 0) {
+                log_full_errno(r == -ESRCH ? LOG_DEBUG : LOG_WARNING, r,
+                               "Failed to acquire pidfd of handoff timestamp sender, ignoring message: %m");
                 return 0;
         }
 
-        log_debug("Got handoff timestamp event for PID " PID_FMT ".", ucred->pid);
+        log_debug("Got handoff timestamp event for PID " PID_FMT ".", pidref.pid);
 
         _cleanup_free_ Unit **units = NULL;
-        int n_units = manager_get_units_for_pidref(m, &PIDREF_MAKE_FROM_PID(ucred->pid), &units);
+        int n_units = manager_get_units_for_pidref(m, &pidref, &units);
         if (n_units < 0) {
-                log_warning_errno(n_units, "Unable to determine units for PID " PID_FMT ", ignoring: %m", ucred->pid);
+                log_warning_errno(n_units, "Unable to determine units for PID " PID_FMT ", ignoring: %m", pidref.pid);
                 return 0;
         }
         if (n_units == 0) {
-                log_debug("Got handoff timestamp for process " PID_FMT " we are not interested in, ignoring.", ucred->pid);
+                log_debug("Got handoff timestamp for process " PID_FMT " we are not interested in, ignoring.", pidref.pid);
                 return 0;
         }
 
@@ -5309,7 +5363,7 @@ static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd
                 if (!UNIT_VTABLE(*u)->notify_handoff_timestamp)
                         continue;
 
-                UNIT_VTABLE(*u)->notify_handoff_timestamp(*u, ucred, &dt);
+                UNIT_VTABLE(*u)->notify_handoff_timestamp(*u, &pidref, &dt);
         }
 
         return 0;
@@ -5318,8 +5372,7 @@ static int manager_dispatch_handoff_timestamp_fd(sd_event_source *source, int fd
 static int manager_dispatch_pidref_transport_fd(sd_event_source *source, int fd, uint32_t revents, void *userdata) {
         Manager *m = ASSERT_PTR(userdata);
         _cleanup_(pidref_done) PidRef child_pidref = PIDREF_NULL, parent_pidref = PIDREF_NULL;
-        _cleanup_close_ int child_pidfd = -EBADF, parent_pidfd = -EBADF;
-        struct ucred *ucred = NULL;
+        _cleanup_close_ int child_pidfd = -EBADF;
         CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int)) * 2) control;
         pid_t child_pid = 0; /* silence false-positive warning by coverity */
         struct msghdr msghdr = {
@@ -5362,48 +5415,46 @@ static int manager_dispatch_pidref_transport_fd(sd_event_source *source, int fd,
                 return 0;
         }
 
+        /* Verify and set parent pidref. On success this takes the SCM_PIDFD fd out of the message. */
+        r = cmsg_get_pidref(&msghdr, /* flags= */ 0, &parent_pidref, /* ret_ucred= */ NULL);
+
         CMSG_FOREACH(cmsg, &msghdr) {
                 if (cmsg->cmsg_level != SOL_SOCKET)
                         continue;
 
-                if (cmsg->cmsg_type == SCM_CREDENTIALS && cmsg->cmsg_len == CMSG_LEN(sizeof(struct ucred))) {
-                        assert(!ucred);
-                        ucred = CMSG_TYPED_DATA(cmsg, struct ucred);
-                } else if (cmsg->cmsg_type == SCM_PIDFD) {
-                        assert(parent_pidfd < 0);
-                        parent_pidfd = *CMSG_TYPED_DATA(cmsg, int);
-                } else if (cmsg->cmsg_type == SCM_RIGHTS) {
+                if (cmsg->cmsg_type == SCM_RIGHTS) {
                         assert(child_pidfd < 0);
                         child_pidfd = *CMSG_TYPED_DATA(cmsg, int);
-                }
+                } else if (cmsg->cmsg_type == SCM_PIDFD)
+                        /* cmsg_get_pidref() leaves the pidfd in place on failure */
+                        safe_close(*CMSG_TYPED_DATA(cmsg, int));
         }
 
         /* From this point on, the fds are owned by our local variables. Call cmsg_close_all no more. */
 
-        /* Verify and set parent pidref. */
-        if (!ucred || !pid_is_valid(ucred->pid)) {
-                log_warning("Received pidref message without valid credentials. Ignoring.");
+        if (r == -ENODATA) {
+                log_warning_errno(r, "Received pidref message without valid credentials. Ignoring.");
                 return 0;
         }
-
-        /* Need to handle kernels without SO_PASSPIDFD where SCM_PIDFD will not be set. */
-        if (parent_pidfd >= 0)
-                r = pidref_set_pidfd_consume(&parent_pidref, TAKE_FD(parent_pidfd));
-        else
-                r = pidref_set_pid(&parent_pidref, ucred->pid);
         if (r < 0) {
-                if (r == -ESRCH)
-                        log_debug_errno(r, "PidRef child process died before message is processed. Ignoring.");
-                else
-                        log_warning_errno(r, "Failed to pin pidref child process, ignoring message: %m");
+                log_full_errno(r == -ESRCH ? LOG_DEBUG : LOG_WARNING, r,
+                               "Failed to acquire pidfd of pidref parent process, ignoring message: %m");
                 return 0;
         }
+        if (r == 0) {
+                /* No SO_PASSPIDFD support in the kernel, hence no SCM_PIDFD. Pin the parent by its PID,
+                 * and accept some raciness. */
+                pid_t parent_pid = parent_pidref.pid;
 
-        if (parent_pidref.pid != ucred->pid) {
-                assert(parent_pidref.fd >= 0);
-                log_warning("Got SCM_PIDFD for parent process " PID_FMT " but got SCM_CREDENTIALS for parent process " PID_FMT ". Ignoring.",
-                            parent_pidref.pid, ucred->pid);
-                return 0;
+                pidref_done(&parent_pidref);
+                r = pidref_set_pid(&parent_pidref, parent_pid);
+                if (r < 0) {
+                        if (r == -ESRCH)
+                                log_debug_errno(r, "PidRef parent process died before message is processed. Ignoring.");
+                        else
+                                log_warning_errno(r, "Failed to pin pidref parent process, ignoring message: %m");
+                        return 0;
+                }
         }
 
         /* Verify and set child pidref. */

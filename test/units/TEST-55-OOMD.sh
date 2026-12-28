@@ -13,7 +13,6 @@ test "$(cat /sys/fs/cgroup/init.scope/memory.high)" != "max"
 
 # Loose checks to ensure the environment has the necessary features for systemd-oomd
 [[ -e /proc/pressure ]] || echo "no PSI" >>/skipped
-[[ "$(get_cgroup_hierarchy)" == "unified" ]] || echo "no cgroupsv2" >>/skipped
 [[ -x /usr/lib/systemd/systemd-oomd ]] || echo "no oomd" >>/skipped
 if [[ -s /skipped ]]; then
     exit 77
@@ -371,6 +370,57 @@ testcase_reload() {
     assert_in 'Default Memory Pressure Duration: 2s' "$(oomctl)"
 
     systemctl stop "$limit_unit" "$duration_unit"
+}
+
+testcase_manager_reload() {
+    # If a setting is dropped from a running unit, systemd-oomd must learn about it when the service manager
+    # reloads or reexecutes, even though its subscription is passed on via the serialization. Check this for
+    # an active slice, which announces its settings when its state is restored, and for a service that is
+    # still starting up, which doesn't, and hence relies on the service manager sending all settings again.
+    local service=TEST-55-OOMD-manager-reload.service slice=TESTOOMDRELOAD.slice
+    local unit verb path
+
+    mkdir -p "/run/systemd/system/$service.d/" "/run/systemd/system/$slice.d/"
+    cat >"/run/systemd/system/$service" <<EOF
+[Service]
+Type=notify
+TimeoutStartSec=infinity
+MemoryAccounting=yes
+Slice=$slice
+ExecStart=sleep infinity
+EOF
+    systemctl daemon-reload
+
+    for verb in daemon-reload daemon-reexec; do
+        systemctl start --no-block "$service"
+        timeout 30 bash -xec "until [[ \$(systemctl show -P ActiveState $service) == activating ]]; do sleep .5; done"
+
+        printf '[Service]\nManagedOOMMemoryPressure=kill\n' >"/run/systemd/system/$service.d/99-managed-oom.conf"
+        printf '[Slice]\nManagedOOMMemoryPressure=kill\n' >"/run/systemd/system/$slice.d/99-managed-oom.conf"
+        systemctl "$verb"
+
+        for unit in "$service" "$slice"; do
+            path="$(systemctl show -P ControlGroup "$unit")"
+            timeout 1m bash -xec "until oomctl | grep -xE '[[:space:]]*Path: ${path:?}' >/dev/null; do sleep 1; done"
+        done
+
+        rm "/run/systemd/system/$service.d/99-managed-oom.conf" "/run/systemd/system/$slice.d/99-managed-oom.conf"
+        systemctl "$verb"
+
+        for unit in "$service" "$slice"; do
+            path="$(systemctl show -P ControlGroup "$unit")"
+            timeout 1m bash -xec "until out=\$(oomctl) && ! grep -xE '[[:space:]]*Path: ${path:?}' <<<\"\$out\" >/dev/null; do sleep 1; done"
+        done
+
+        # The units themselves were left alone
+        assert_eq "$(systemctl show -P ActiveState "$service")" "activating"
+        assert_eq "$(systemctl show -P ActiveState "$slice")" "active"
+
+        systemctl stop "$service" "$slice"
+    done
+
+    rm -rf "/run/systemd/system/$service" "/run/systemd/system/$service.d" "/run/systemd/system/$slice.d"
+    systemctl daemon-reload
 }
 
 testcase_kernel_oom() {

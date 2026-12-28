@@ -334,7 +334,7 @@ int dns_answer_contains_zone_nsec3(DnsAnswer *answer, const char *zone) {
         DnsResourceRecord *rr;
         int r;
 
-        /* Checks whether the specified answer contains at least one NSEC3 RR in the specified zone */
+        /* Checks whether the specified answer contains at least one NSEC3 RR in, and signed by, the specified zone */
 
         DNS_ANSWER_FOREACH(rr, answer) {
                 const char *p;
@@ -350,6 +350,14 @@ int dns_answer_contains_zone_nsec3(DnsAnswer *answer, const char *zone) {
                         continue;
 
                 r = dns_name_equal(p, zone);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        continue;
+
+                r = dns_resource_record_is_signer(rr, zone);
+                if (r == -ENODATA) /* No signing RR known. */
+                        continue;
                 if (r != 0)
                         return r;
         }
@@ -813,6 +821,12 @@ int dns_answer_has_dname_for_cname(DnsAnswer *a, DnsResourceRecord *cname) {
                 if (rr->key->type != DNS_TYPE_DNAME)
                         continue;
                 if (rr->key->class != cname->key->class)
+                        continue;
+
+                r = dns_name_endswith_strict(dns_resource_key_name(cname->key), dns_resource_key_name(rr->key));
+                if (r < 0)
+                        return r;
+                if (r == 0)
                         continue;
 
                 r = dns_name_change_suffix(cname->cname.name, rr->dname.name, dns_resource_key_name(rr->key), &n);

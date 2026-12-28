@@ -124,6 +124,12 @@ All tools:
   this only controls use of Unicode emoji glyphs, and has no effect on other
   Unicode glyphs.
 
+* `$SYSTEMD_PROGRESS_BAR=0` — if set, tools such as `systemd-repart`,
+  `systemd-import` or `systemd-pull` will not draw progress bars on the
+  terminal. This is used by `systemd-sysupdate` when invoking `systemd-import`
+  and `systemd-pull`, as it draws its own progress bars based on the progress
+  information they report via `sd_notify()`.
+
 * `$RUNTIME_DIRECTORY` — various tools use this variable to locate the
   appropriate path under `/run/`. This variable is also set by the manager when
   `RuntimeDirectory=` is used, see systemd.exec(5).
@@ -163,6 +169,10 @@ All tools:
   `systemd-dissect`, `systemd-nspawn` and `systemd-sysext`/`systemd-confext`.
   It cannot turn this on for other uses (including `systemd-mountfsd`),
   which act on behalf of unprivileged clients.
+
+*  `$SYSTEMD_PTYFWD_ALLOW_HOTKEYS=` — takes a boolean. If false, turns off
+  the ^] disconnect sequence, and other hotkeys in systemd's PTY handling
+  utilities, such as in `systemd-run`, and in `ptyctl`.
 
 `systemctl`:
 
@@ -281,6 +291,13 @@ All tools:
   hence synthesize drop-in snippets and symlinks for all boot entries at boot
   or whenever they change if it wants to integrate with `systemd-logind`'s
   APIs.
+
+* `$SYSTEMD_SEAT_UEVENTS_TIMEOUT_SEC` — specifies the maximum time
+  `systemd-logind` waits for `systemd-udevd` to process the uevents it
+  triggers when the active session of a seat changes, before it resumes the
+  devices of the active session anyway. If no time unit is specified, assumes
+  seconds. The usual other units are understood, too (us, ms, s, min, h, d, w,
+  month, y). If it is not set, the built-in default of 30 seconds is used.
 
 `systemd-udevd` and sd-device library:
 
@@ -454,6 +471,15 @@ All tools:
 * `$SYSTEMD_RESOLVED_SYNTHESIZE_HOSTNAME` — if set to "0", `systemd-resolved`
   won't synthesize A/AAAA/PTR RRs for the system hostname on either regular nor
   reverse lookups.
+
+* `$SYSTEMD_RESOLVED_DNSSD_SERVICES_MAX` — takes a positive integer. Defaults
+  to 1024. Limits the number of DNS-SD services that `systemd-resolved` may
+  register, including both the ones loaded from `*.dnssd` files and the ones
+  registered at runtime.
+
+* `$SYSTEMD_RESOLVED_DNSSD_TXT_RECORDS_MAX` — takes a positive integer.
+  Defaults to 16. Limits the number of TXT records of a DNS-SD service, both
+  loaded from `*.dnssd` files and registered at runtime.
 
 `systemd-sysext`:
 
@@ -656,6 +682,16 @@ disk images with `--image=` or similar:
   modules (.so). This is useful for debugging token modules: set this
   environment variable to the build directory and you are set. This variable
   is only supported when systemd is compiled in developer mode.
+
+Tools that use a TPM2, such as `systemd-cryptsetup`, `systemd-cryptenroll`,
+`systemd-pcrlock` and the libcryptsetup TPM2 token plugin:
+
+* `$SYSTEMD_TPM2_DEVICE` – selects the TPM2 to use when none is given
+  explicitly, in place of the auto-detected TPM2 device node. Takes either a
+  device node path such as `/dev/tpmrm1`, or a TCTI driver name and its
+  configuration separated by a colon, for example `swtpm:path=/run/swtpm/sock`
+  for a software TPM. If set to the empty string, the TCTI selection logic of
+  tpm2-tss is used.
 
 Various tools that read passwords from the TTY, such as `systemd-cryptenroll`,
 `systemd-dissect` and `homectl`:
@@ -874,6 +910,13 @@ Tools using the Varlink protocol (such as `varlinkctl`) or sd-bus (such as
 * `$SYSTEMD_VARLINK_BRIDGES_DIR` – overrides the default `$LIBEXEC/varlink-bridges/`
   path when looking up custom scheme bridge helper binaries.
 
+* `$SYSTEMD_VARLINK_EXEC_EXIT_TIMEOUT_SEC` – takes a timespan. When a Varlink
+  connection to a service process spawned by the client (e.g. via the `exec:`
+  transport) is closed, the client waits up to the specified time for the
+  process to exit on its own, before sending it `SIGTERM`. Defaults to 0, i.e.
+  the process is terminated right away. Not applied if the connection has been
+  upgraded to another protocol.
+
 `systemd-mountfsd`:
 
 * `$SYSTEMD_MOUNTFSD_TRUSTED_DIRECTORIES` – takes a boolean argument. If true
@@ -983,3 +1026,12 @@ Tools using the Varlink protocol (such as `varlinkctl`) or sd-bus (such as
 
 * `$SYSTEMD_REPORT_GEOIP_ENDPOINT` – takes an HTTP endpoint
   URL. Overrides the GeoIP endpoint to use.
+
+`systemd-ldconfig`:
+
+* `$SYSTEMD_LDCONFIG_USE_AUX_CACHE` – takes a boolean. Controls whether
+  `systemd-ldconfig`, which is invoked by `ldconfig.service`, lets `ldconfig`
+  use its auxiliary cache (`/var/cache/ldconfig/aux-cache`). If unset, the
+  auxiliary cache is ignored if `/usr/` is read-only or on overlayfs, as its
+  entries cannot be trusted when `/usr/` is replaced as a whole by an image, and
+  used otherwise.

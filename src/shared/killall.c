@@ -125,6 +125,7 @@ static bool ignore_proc(PidRef *pid, bool warn_rootfs) {
 
 static void log_children_not_yet_killed(Set *pids) {
         _cleanup_free_ char *lst_child = NULL;
+        size_t len = 0;
         int r;
 
         void *p;
@@ -132,9 +133,9 @@ static void log_children_not_yet_killed(Set *pids) {
                 _cleanup_free_ char *s = NULL;
 
                 if (pid_get_comm(PTR_TO_PID(p), &s) >= 0)
-                        r = strextendf_with_separator(&lst_child, ", ", PID_FMT " (%s)", PTR_TO_PID(p), s);
+                        r = strextendf_full(&lst_child, &len, ", ", PID_FMT " (%s)", PTR_TO_PID(p), s);
                 else
-                        r = strextendf_with_separator(&lst_child, ", ", PID_FMT, PTR_TO_PID(p));
+                        r = strextendf_full(&lst_child, &len, ", ", PID_FMT, PTR_TO_PID(p));
                 if (r < 0)
                         return (void) log_oom_warning();
         }
@@ -282,7 +283,7 @@ static int killall(int sig, Set *pids, bool send_sighup) {
                          * don't want to trigger reloads of daemon processes. Also we make sure to only send
                          * this after SIGTERM so that SIGTERM is always first in the queue. */
 
-                        if (get_ctty_devnr(pidref.pid, /* ret= */ NULL) >= 0)
+                        if (pidref_get_ctty_devnr(&pidref, /* ret= */ NULL) >= 0)
                                 /* it's OK if the process is gone, just ignore the result */
                                 (void) pidref_kill(&pidref, SIGHUP);
                 }

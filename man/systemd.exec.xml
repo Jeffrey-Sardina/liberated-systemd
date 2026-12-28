@@ -1674,6 +1674,11 @@ CapabilityBoundingSet=~CAP_B CAP_C</programlisting>
         <varname>CacheDirectoryMode=</varname>, <varname>LogsDirectoryMode=</varname> and
         <varname>ConfigurationDirectoryMode=</varname>.</para>
 
+        <para>When a system unit specifies both a directory and one of its descendants, for example
+        <varname>StateDirectory=app app/data/db</varname>, the components below the outer directory
+        (<filename>data</filename> and <filename>db</filename> in this example) must be directories,
+        not symbolic links.</para>
+
         <para>These options imply <varname>BindPaths=</varname> for the specified paths. When combined with
         <varname>RootDirectory=</varname> or <varname>RootImage=</varname> these paths always reside on the host and
         are mounted from there into the unit's file system namespace.</para>
@@ -1945,9 +1950,10 @@ ExecPaths=/usr/sbin/my_daemon /usr/lib /usr/lib64
         This option may be specified more than once, in which case temporary file systems are mounted on all listed mount
         points. If the empty string is assigned to this option, the list is reset, and all prior assignments have no effect.
         Each mount point may optionally be suffixed with a colon (<literal>:</literal>) and mount options such as
-        <literal>size=10%</literal> or <literal>ro</literal>. By default, each temporary file system is mounted
-        with <literal>nodev,strictatime,mode=0755</literal>. These can be disabled by explicitly specifying the corresponding
-        mount options, e.g., <literal>dev</literal> or <literal>nostrictatime</literal>.</para>
+        <literal>size=20%</literal> or <literal>ro</literal>. By default, each temporary file system is mounted
+        with <literal>nodev,strictatime,mode=0755,size=10%,nr_inodes=400k</literal>. These can be disabled or
+        overridden by explicitly specifying the corresponding mount options, e.g., <literal>dev</literal>,
+        <literal>nostrictatime</literal>, or <literal>size=20%</literal>.</para>
 
         <para>This is useful to hide files or directories not relevant to the processes invoked by the unit, while necessary
         files or directories can be still accessed by combining with <varname>BindPaths=</varname> or
@@ -1991,9 +1997,10 @@ BindReadOnlyPaths=/var/lib/systemd</programlisting>
         is added.</para>
 
         <para>If <literal>disconnected</literal>, the directories will each be backed by a completely new
-        tmpfs instance, meaning that the storage is fully disconnected from the host namespace. The tmpfs
-        instances are not shared with other units even if the <varname>JoinsNamespaceOf=</varname>
-        directive is used.
+        tmpfs instance, meaning that the storage is fully disconnected from the host namespace. Each tmpfs
+        instance is mounted with
+        <literal>nosuid,nodev,strictatime,mode=1777,size=10%,nr_inodes=400k</literal>. The tmpfs instances
+        are not shared with other units even if the <varname>JoinsNamespaceOf=</varname> directive is used.
         If <varname>DefaultDependencies=no</varname> is specified,
         <varname>RequiresMountsFor=/WantsMountsFor=</varname> for <filename>/var/</filename> is not
         specified, and <varname>RootDirectory=/RootImage=</varname> is not specified, then a new tmpfs is
@@ -2485,8 +2492,7 @@ BindReadOnlyPaths=/var/lib/systemd</programlisting>
         will run in a cgroup namespace with a private read-only mount of <filename>/sys/fs/cgroup/</filename>.
         Defaults to off. If <varname>ProtectControlGroups=</varname> is set, <varname>MountAPIVFS=yes</varname>
         is implied. Note <literal>private</literal> and <literal>strict</literal> are downgraded to false and
-        true respectively unless the system is using the unified control group hierarchy and the kernel supports
-        cgroup namespaces.</para>
+        true respectively unless the kernel supports cgroup namespaces.</para>
 
         <para>Except for container managers no services should require write access to the control groups hierarchies;
         it is hence recommended to set <varname>ProtectControlGroups=</varname> to true or <literal>strict</literal>
@@ -2684,8 +2690,7 @@ RestrictFileSystems=ext4</programlisting>
         system.</para>
 
         <para>Note that this setting might not be supported on some systems (for example if the LSM eBPF hook is
-        not enabled in the underlying kernel or if not using the unified control group hierarchy). In that case this setting
-        has no effect.</para>
+        not enabled in the underlying kernel). In that case this setting has no effect.</para>
 
         <xi:include href="cgroup-sandboxing.xml" xpointer="singular"/>
 
@@ -2874,13 +2879,13 @@ RestrictNamespaces=~cgroup net</programlisting>
         <listitem><para>Takes a boolean argument. If set, attempts to create memory mappings that are writable and
         executable at the same time, or to change existing memory mappings to become executable, or mapping shared
         memory segments as executable, are prohibited. Specifically, a system call filter is added (or
-        preferably, an equivalent kernel check is enabled with
-        <citerefentry><refentrytitle>prctl</refentrytitle><manvolnum>2</manvolnum></citerefentry>) that
-        rejects <citerefentry><refentrytitle>mmap</refentrytitle><manvolnum>2</manvolnum></citerefentry>
+        preferably, a kernel check is enabled with
+        <citerefentry><refentrytitle>prctl</refentrytitle><manvolnum>2</manvolnum></citerefentry>) to reject
+        <citerefentry><refentrytitle>mmap</refentrytitle><manvolnum>2</manvolnum></citerefentry>
         system calls with both <constant>PROT_EXEC</constant> and <constant>PROT_WRITE</constant> set,
-        <citerefentry><refentrytitle>mprotect</refentrytitle><manvolnum>2</manvolnum></citerefentry> or
+        and <citerefentry><refentrytitle>mprotect</refentrytitle><manvolnum>2</manvolnum></citerefentry> or
         <citerefentry><refentrytitle>pkey_mprotect</refentrytitle><manvolnum>2</manvolnum></citerefentry> system calls
-        with <constant>PROT_EXEC</constant> set and
+        with <constant>PROT_EXEC</constant> set. A system call filter also rejects
         <citerefentry><refentrytitle>shmat</refentrytitle><manvolnum>2</manvolnum></citerefentry> system calls with
         <constant>SHM_EXEC</constant> set. Note that this option is incompatible with programs and libraries that
         generate program code dynamically at runtime, including JIT execution engines, executable stacks, and code

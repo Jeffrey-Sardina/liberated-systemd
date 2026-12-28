@@ -15,6 +15,7 @@
 #include "network-util.h"
 #include "pretty-print.h"
 #include "resolve-util.h"
+#include "socket-util.h"
 #include "tests.h"
 #include "test-varlink-idl-util.h"
 #include "varlink-idl-util.h"
@@ -205,6 +206,43 @@ static SD_VARLINK_DEFINE_INTERFACE_FULL(
                 &vl_method_ExperimentalMethodTest,
                 &vl_error_ExperimentalErrorTest);
 
+static SD_VARLINK_DEFINE_ENUM_TYPE(
+                ObsoleteValuesEnumTest,
+                SD_VARLINK_DEFINE_ENUM_VALUE(foo),
+                SD_VARLINK_DEFINE_ENUM_VALUE_FULL(bar, SD_VARLINK_OBSOLETE));
+
+static SD_VARLINK_DEFINE_STRUCT_TYPE_FULL(
+                ObsoleteStructTest,
+                SD_VARLINK_OBSOLETE,
+                SD_VARLINK_DEFINE_FIELD(x, SD_VARLINK_BOOL, 0));
+
+static SD_VARLINK_DEFINE_STRUCT_TYPE(
+                StructWithObsoleteTest,
+                SD_VARLINK_DEFINE_FIELD_BY_TYPE(e, ObsoleteValuesEnumTest, 0),
+                SD_VARLINK_DEFINE_FIELD(x, SD_VARLINK_INT, SD_VARLINK_OBSOLETE),
+                SD_VARLINK_DEFINE_FIELD_BY_TYPE(s, ObsoleteStructTest, SD_VARLINK_NULLABLE|SD_VARLINK_MAP),
+                SD_VARLINK_DEFINE_FIELD(y, SD_VARLINK_STRING, SD_VARLINK_NULLABLE|SD_VARLINK_EXPERIMENTAL|SD_VARLINK_OBSOLETE));
+
+static SD_VARLINK_DEFINE_METHOD_FULL(
+                ObsoleteMethodTest,
+                SD_VARLINK_SUPPORTS_MORE|SD_VARLINK_OBSOLETE,
+                SD_VARLINK_DEFINE_INPUT(x, SD_VARLINK_STRING, SD_VARLINK_NULLABLE|SD_VARLINK_OBSOLETE),
+                SD_VARLINK_DEFINE_OUTPUT_BY_TYPE(s, StructWithObsoleteTest, 0));
+
+static SD_VARLINK_DEFINE_ERROR_FULL(
+                ObsoleteErrorTest,
+                SD_VARLINK_EXPERIMENTAL|SD_VARLINK_OBSOLETE,
+                SD_VARLINK_DEFINE_FIELD(x, SD_VARLINK_STRING, SD_VARLINK_OBSOLETE));
+
+static SD_VARLINK_DEFINE_INTERFACE(
+                xyz_obsolete,
+                "xyz.obsolete",
+                &vl_type_ObsoleteValuesEnumTest,
+                &vl_type_ObsoleteStructTest,
+                &vl_type_StructWithObsoleteTest,
+                &vl_method_ObsoleteMethodTest,
+                &vl_error_ObsoleteErrorTest);
+
 static void test_parse_format_one(const sd_varlink_interface *iface) {
         _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *parsed = NULL;
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *json = NULL, *json2 = NULL;
@@ -213,10 +251,10 @@ static void test_parse_format_one(const sd_varlink_interface *iface) {
         ASSERT_NOT_NULL(iface);
 
         ASSERT_OK(sd_varlink_idl_dump(stdout, iface, SD_VARLINK_IDL_FORMAT_COLOR, /* cols= */ SIZE_MAX));
-        ASSERT_OK(varlink_idl_consistent(iface, LOG_ERR));
+        ASSERT_OK(varlink_idl_consistent(iface));
         ASSERT_OK(sd_varlink_idl_format(iface, &text));
         ASSERT_OK(sd_varlink_idl_parse(text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
-        ASSERT_OK(varlink_idl_consistent(parsed, LOG_ERR));
+        ASSERT_OK(varlink_idl_consistent(parsed));
         ASSERT_OK(sd_varlink_idl_format(parsed, &text2));
 
         ASSERT_STREQ(text, text2);
@@ -240,10 +278,10 @@ static void test_parse_format_one(const sd_varlink_interface *iface) {
 
         /* Do the same thing, but aggressively line break, and make sure this is roundtrippable as well */
         ASSERT_OK(sd_varlink_idl_dump(stdout, iface, SD_VARLINK_IDL_FORMAT_COLOR, 23));
-        ASSERT_OK(varlink_idl_consistent(iface, LOG_ERR));
+        ASSERT_OK(varlink_idl_consistent(iface));
         ASSERT_OK(sd_varlink_idl_format_full(iface, /* flags= */ 0, 23, &text));
         ASSERT_OK(sd_varlink_idl_parse(text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
-        ASSERT_OK(varlink_idl_consistent(parsed, LOG_ERR));
+        ASSERT_OK(varlink_idl_consistent(parsed));
         ASSERT_OK(sd_varlink_idl_format_full(parsed, /* flags= */ 0, 23, &text2));
 
         ASSERT_STREQ(text, text2);
@@ -307,6 +345,7 @@ TEST(parse_format) {
                 &vl_interface_org_varlink_service,
                 &vl_interface_xyz_test,
                 &vl_interface_xyz_experimental,
+                &vl_interface_xyz_obsolete,
         };
 
         bool sep = false;
@@ -348,7 +387,8 @@ TEST(format_json) {
         ASSERT_OK(sd_varlink_idl_format_json(iface, &v));
         ASSERT_OK(sd_json_variant_format(v, /* flags= */ 0, &text));
         static const char expected[] =
-                "{\"name\":\"org.example.Format\",\"experimental\":true,"
+                "{\"mediaType\":\"application/vnd.uapi.20.interface\","
+                "\"name\":\"org.example.Format\",\"experimental\":true,"
                 "\"comment\":\"A comment on the interface\",\"symbols\":[{\"kind\":\"type\",\"name\":\"Color\","
                 "\"typeKind\":\"enum\",\"values\":[{\"name\":\"red\"},{\"name\":\"green\"}]},{\"kind\":\"type\","
                 "\"name\":\"Reply\",\"typeKind\":\"struct\",\"fields\":[{\"name\":\"count\",\"type\":\"int\"},"
@@ -375,7 +415,7 @@ TEST(experimental) {
         ASSERT_FALSE(FLAGS_SET(vl_type_ExperimentalEnumTest.fields[0].field_flags, SD_VARLINK_EXPERIMENTAL));
         ASSERT_TRUE(FLAGS_SET(vl_type_ExperimentalEnumTest.fields[1].field_flags, SD_VARLINK_EXPERIMENTAL));
 
-        ASSERT_OK(varlink_idl_consistent(&vl_interface_xyz_experimental, LOG_ERR));
+        ASSERT_OK(varlink_idl_consistent(&vl_interface_xyz_experimental));
 }
 
 TEST(method_flags_roundtrip) {
@@ -543,14 +583,16 @@ TEST(experimental_parse) {
         parsed = sd_varlink_interface_free(parsed);
         ASSERT_OK(sd_varlink_idl_parse(formatted, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
         ASSERT_FALSE(field_is_experimental(parsed, "Foo", "a"));
-        ASSERT_OK(varlink_idl_consistent(parsed, LOG_DEBUG));
+        ASSERT_OK(varlink_idl_consistent(parsed));
 }
 
 static int parse_and_check_consistent(const char *text) {
         _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *parsed = NULL;
 
         ASSERT_OK(sd_varlink_idl_parse(text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
-        return varlink_idl_consistent(parsed, LOG_DEBUG);
+
+        BLOCK_LOG_CLAMP(LOG_DEBUG);
+        return varlink_idl_consistent(parsed);
 }
 
 TEST(experimental_consistent) {
@@ -661,6 +703,126 @@ TEST(experimental_consistent) {
                         "))\n"), EUCLEAN);
 }
 
+TEST(obsolete_roundtrip) {
+        _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *parsed = NULL;
+        _cleanup_free_ char *text = NULL;
+
+        ASSERT_OK(varlink_idl_consistent(&vl_interface_xyz_obsolete));
+
+        ASSERT_OK(sd_varlink_idl_format(&vl_interface_xyz_obsolete, &text));
+        ASSERT_OK(sd_varlink_idl_parse(text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
+        ASSERT_OK(varlink_idl_consistent(parsed));
+
+        for (const sd_varlink_symbol *const *s = vl_interface_xyz_obsolete.symbols; *s; s++) {
+                const sd_varlink_symbol *p = ASSERT_PTR(varlink_idl_find_symbol(parsed, (*s)->symbol_type, (*s)->name));
+
+                ASSERT_EQ((uint64_t) p->symbol_flags, (uint64_t) (*s)->symbol_flags);
+
+                for (const sd_varlink_field *f = (*s)->fields; f->field_type != _SD_VARLINK_FIELD_TYPE_END_MARKER; f++)
+                        ASSERT_EQ((uint64_t) ASSERT_PTR(varlink_idl_find_field(p, f->name))->field_flags,
+                                  (uint64_t) f->field_flags);
+        }
+}
+
+TEST(obsolete_parse) {
+        _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *parsed = NULL;
+        _cleanup_free_ char *formatted = NULL;
+        const sd_varlink_symbol *foo, *bar;
+        size_t n_markers = 0;
+
+        static const char text[] =
+                "# [Obsolete]\n"
+                "# [Experimental]\n"
+                "interface xyz.parse\n"
+                "\n"
+                "type Foo (\n"
+                "\ta,\n"
+                "\t# [Obsolete]\n"
+                "\t# A comment between marker and enum value\n"
+                "\tb\n"
+                ")\n"
+                "\n"
+                "# [Obsolete]\n"
+                "# [Supports 'more' flag]\n"
+                "# [Experimental]\n"
+                "method Bar(\n"
+                "\t# [obsolete]\n"
+                "\tx: ?Foo\n"
+                ") -> (\n"
+                "\t# [Obsolete]\n"
+                "\ty: int\n"
+                ")\n";
+
+        ASSERT_OK(sd_varlink_idl_parse(text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &parsed));
+        ASSERT_OK(varlink_idl_consistent(parsed));
+
+        ASSERT_EQ((uint64_t) parsed->interface_flags, (uint64_t) (SD_VARLINK_EXPERIMENTAL|SD_VARLINK_OBSOLETE));
+
+        foo = ASSERT_PTR(varlink_idl_find_symbol(parsed, SD_VARLINK_ENUM_TYPE, "Foo"));
+        ASSERT_EQ((uint64_t) foo->symbol_flags, UINT64_C(0));
+        ASSERT_EQ((uint64_t) ASSERT_PTR(varlink_idl_find_field(foo, "a"))->field_flags, UINT64_C(0));
+        ASSERT_EQ((uint64_t) ASSERT_PTR(varlink_idl_find_field(foo, "b"))->field_flags, (uint64_t) SD_VARLINK_OBSOLETE);
+
+        bar = ASSERT_PTR(varlink_idl_find_symbol(parsed, SD_VARLINK_METHOD, "Bar"));
+        ASSERT_EQ((uint64_t) bar->symbol_flags,
+                  (uint64_t) (SD_VARLINK_SUPPORTS_MORE|SD_VARLINK_EXPERIMENTAL|SD_VARLINK_OBSOLETE));
+        ASSERT_EQ((uint64_t) ASSERT_PTR(varlink_idl_find_field(bar, "x"))->field_flags, (uint64_t) SD_VARLINK_NULLABLE);
+        ASSERT_EQ((uint64_t) ASSERT_PTR(varlink_idl_find_field(bar, "y"))->field_flags, (uint64_t) SD_VARLINK_OBSOLETE);
+
+        ASSERT_OK(sd_varlink_idl_format(parsed, &formatted));
+        for (const char *m = formatted; (m = strstr(m, "# [Obsolete]\n")); m++)
+                n_markers++;
+        ASSERT_EQ(n_markers, 4U);
+        ASSERT_NOT_NULL(strstr(formatted, "# [Experimental]\n# [Obsolete]\ninterface xyz.parse\n"));
+        ASSERT_NOT_NULL(strstr(formatted, "# [obsolete]\n"));
+}
+
+TEST(obsolete_format_json) {
+        _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *iface = NULL;
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
+        _cleanup_free_ char *text = NULL;
+
+        ASSERT_OK(sd_varlink_idl_parse(
+                                "# [Obsolete]\n"
+                                "interface xyz.json\n"
+                                "# [Obsolete]\n"
+                                "type Foo (\n"
+                                "\ta,\n"
+                                "\t# [Obsolete]\n"
+                                "\tb\n"
+                                ")\n"
+                                "method Bar(\n"
+                                "\t# [Obsolete]\n"
+                                "\tx: ?(\n"
+                                "\t\t# [Obsolete]\n"
+                                "\t\tc\n"
+                                "\t)\n"
+                                ") -> ()\n",
+                                /* reterr_line= */ NULL, /* reterr_column= */ NULL, &iface));
+
+        ASSERT_OK(sd_varlink_idl_format_json(iface, &v));
+        ASSERT_OK(sd_json_variant_format(v, /* flags= */ 0, &text));
+        ASSERT_STREQ(text,
+                     "{\"mediaType\":\"application/vnd.uapi.20.interface\",\"name\":\"xyz.json\",\"obsolete\":true,"
+                     "\"symbols\":[{\"kind\":\"type\",\"name\":\"Foo\",\"obsolete\":true,\"typeKind\":\"enum\","
+                     "\"values\":[{\"name\":\"a\"},{\"name\":\"b\",\"obsolete\":true}]},{\"kind\":\"method\","
+                     "\"name\":\"Bar\",\"input\":[{\"name\":\"x\",\"obsolete\":true,\"enum\":[{\"name\":\"c\","
+                     "\"obsolete\":true}],\"nullable\":true}],\"output\":[]}]}");
+}
+
+TEST(obsolete_validate) {
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *call = NULL, *reply = NULL;
+
+        ASSERT_OK(sd_json_buildo(&call, SD_JSON_BUILD_PAIR_STRING("x", "foo")));
+        ASSERT_OK(varlink_idl_validate_method_call(&vl_method_ObsoleteMethodTest, call, /* flags= */ 0, /* reterr_bad_field= */ NULL));
+
+        ASSERT_OK(sd_json_buildo(&reply,
+                                 SD_JSON_BUILD_PAIR("s", SD_JSON_BUILD_OBJECT(
+                                                                 SD_JSON_BUILD_PAIR_STRING("e", "bar"),
+                                                                 SD_JSON_BUILD_PAIR_INTEGER("x", 1)))));
+        ASSERT_OK(varlink_idl_validate_method_reply(&vl_method_ObsoleteMethodTest, reply, /* flags= */ 0, /* reterr_bad_field= */ NULL));
+}
+
 static SD_VARLINK_DEFINE_STRUCT_TYPE_FULL(
                 BadFlagsStructTest,
                 SD_VARLINK_SUPPORTS_MORE,
@@ -687,9 +849,11 @@ static SD_VARLINK_DEFINE_INTERFACE_FULL(
                 &vl_type_ExperimentalEnumTest);
 
 TEST(invalid_flags) {
-        ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_symbol_flags, LOG_DEBUG), EUCLEAN);
-        ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_enum_value_flags, LOG_DEBUG), EUCLEAN);
-        ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_interface_flags, LOG_DEBUG), EUCLEAN);
+        LOG_CLAMP(LOG_DEBUG) {
+                ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_symbol_flags), EUCLEAN);
+                ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_enum_value_flags), EUCLEAN);
+                ASSERT_ERROR(varlink_idl_consistent(&vl_interface_xyz_bad_interface_flags), EUCLEAN);
+        }
 }
 
 TEST(parse) {
@@ -930,7 +1094,7 @@ TEST(validate_method_call) {
         _cleanup_(sd_varlink_unrefp) sd_varlink *v = NULL;
         pthread_t t;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0, fd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, fd));
         ASSERT_EQ(pthread_create(&t, NULL, server_thread, FD_TO_PTR(TAKE_FD(fd[1]))), 0);
         ASSERT_OK(sd_varlink_connect_fd(&v, TAKE_FD(fd[0])));
 

@@ -11,9 +11,11 @@
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "af-list.h"
 #include "alloc-util.h"
 #include "errno-util.h"
 #include "escape.h"
@@ -145,6 +147,25 @@ TEST(sockaddr_equal) {
         ASSERT_FALSE(sockaddr_equal(&e, &h));
 }
 
+TEST(socket_address_equal_unix) {
+        ASSERT_OK_POSITIVE(socket_address_equal_unix("/run/foo", "/run/foo"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("/run/foo", "/run/bar"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("/run/foo", "/run/foobar"));
+
+        ASSERT_OK_POSITIVE(socket_address_equal_unix("@foo", "@foo"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("@foo", "@bar"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("@foo", "@foobar"));
+
+        /* A path and an abstract name never match, even if the names or the sizes are the same */
+        ASSERT_OK_ZERO(socket_address_equal_unix("/foo", "@foo"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("@/foo", "/foo"));
+        ASSERT_OK_ZERO(socket_address_equal_unix("/foo", "@foox"));
+
+        ASSERT_ERROR(socket_address_equal_unix("foo", "/run/foo"), EPROTO);
+        ASSERT_ERROR(socket_address_equal_unix("/run/foo", "vsock:2:1234"), EPROTO);
+        ASSERT_ERROR(socket_address_equal_unix("/run/foo", "@"), EINVAL);
+}
+
 TEST(sockaddr_un_len) {
         static const struct sockaddr_un fs = {
                 .sun_family = AF_UNIX,
@@ -239,7 +260,7 @@ TEST(getpeercred_getpeergroups) {
                         n_test_gids = (size_t) r;
                 }
 
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, pair));
 
                 ASSERT_OK(getpeercred(pair[0], &ucred));
 
@@ -267,7 +288,7 @@ TEST(passfd_read) {
         _cleanup_close_pair_ int pair[2] = EBADF_PAIR;
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD0, pair));
 
         r = ASSERT_OK(pidref_safe_fork("(passfd_read)", FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_WAIT, /* ret= */ NULL));
 
@@ -306,11 +327,11 @@ TEST(passfd_read) {
 
 TEST(recvmsg_safe_packet) {
         /* AF_PACKET refuses MSG_CMSG_CLOEXEC with EINVAL, recvmsg_safe() must only pass it for AF_UNIX */
-        _cleanup_close_ int fd = socket(AF_PACKET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        _cleanup_close_ int fd = xsocket(AF_PACKET, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0);
         if (fd < 0) {
-                if (ERRNO_IS_PRIVILEGE(errno) || ERRNO_IS_NOT_SUPPORTED(errno))
-                        return (void) log_tests_skipped_errno(errno, "Failed to create AF_PACKET socket");
-                ASSERT_OK_ERRNO(fd);
+                if (ERRNO_IS_NEG_PRIVILEGE(fd) || ERRNO_IS_NEG_NOT_SUPPORTED(fd))
+                        return (void) log_tests_skipped_errno(fd, "Failed to create AF_PACKET socket");
+                ASSERT_OK(fd);
         }
 
         CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(int))) control = {};
@@ -325,15 +346,27 @@ TEST(recvmsg_safe_packet) {
         ASSERT_ERROR(recvmsg_safe(fd, &msg, MSG_DONTWAIT), EAGAIN);
 }
 
-static int make_loopback_udp_socket(union sockaddr_union *ret) {
+static int make_loopback_udp_socket_full(int af, union sockaddr_union *ret) {
+        assert(IN_SET(af, AF_INET, AF_INET6));
         assert(ret);
 
-        _cleanup_close_ int fd = ASSERT_OK_ERRNO(socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
-        union sockaddr_union sa = {
-                .in.sin_family = AF_INET,
-                .in.sin_addr.s_addr = htobe32(INADDR_LOOPBACK),
-        };
-        socklen_t salen = sizeof(sa.in);
+        _cleanup_close_ int fd = ASSERT_OK(xsocket(af, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0));
+        union sockaddr_union sa = {};
+        socklen_t salen;
+
+        if (af == AF_INET) {
+                sa.in = (struct sockaddr_in) {
+                        .sin_family = AF_INET,
+                        .sin_addr.s_addr = htobe32(INADDR_LOOPBACK),
+                };
+                salen = sizeof(sa.in);
+        } else {
+                sa.in6 = (struct sockaddr_in6) {
+                        .sin6_family = AF_INET6,
+                        .sin6_addr = in6addr_loopback,
+                };
+                salen = sizeof(sa.in6);
+        }
 
         /* The loopback interface is down when running in a network namespace without networking, e.g. in
          * package build sandboxes. Depending on the kernel either bind() fails then, or bind() succeeds
@@ -343,7 +376,7 @@ static int make_loopback_udp_socket(union sockaddr_union *ret) {
         if (r >= 0) {
                 ASSERT_OK_ERRNO(getsockname(fd, &sa.sa, &salen));
 
-                _cleanup_close_ int probe_fd = ASSERT_OK_ERRNO(socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0));
+                _cleanup_close_ int probe_fd = ASSERT_OK(xsocket(af, SOCK_DGRAM, /* protocol= */ 0));
                 r = RET_NERRNO(connect(probe_fd, &sa.sa, salen));
         }
         if (IN_SET(r, -EADDRNOTAVAIL, -ENETUNREACH)) {
@@ -356,13 +389,17 @@ static int make_loopback_udp_socket(union sockaddr_union *ret) {
         return TAKE_FD(fd);
 }
 
+static int make_loopback_udp_socket(union sockaddr_union *ret) {
+        return make_loopback_udp_socket_full(AF_INET, ret);
+}
+
 TEST(recvmsg_safe_short_name) {
         union sockaddr_union sa;
         _cleanup_close_ int fd = make_loopback_udp_socket(&sa);
         if (fd < 0)
                 return;
 
-        _cleanup_close_ int sender_fd = ASSERT_OK_ERRNO(socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0));
+        _cleanup_close_ int sender_fd = ASSERT_OK(xsocket(AF_INET, SOCK_DGRAM, /* protocol= */ 0));
 
         /* The kernel reports the full address length in msg_namelen even if the buffer is shorter, and
          * silently truncates the address. Such a truncated address must be refused. */
@@ -407,11 +444,11 @@ static void send_udp_from_port_zero(int raw_fd, uint16_t dest_port) {
 }
 
 TEST(recvmsg_safe_port_zero) {
-        _cleanup_close_ int raw_fd = socket(AF_INET, SOCK_RAW|SOCK_CLOEXEC, IPPROTO_UDP);
+        _cleanup_close_ int raw_fd = xsocket(AF_INET, SOCK_RAW, IPPROTO_UDP);
         if (raw_fd < 0) {
-                if (ERRNO_IS_PRIVILEGE(errno) || ERRNO_IS_NOT_SUPPORTED(errno))
-                        return (void) log_tests_skipped_errno(errno, "Failed to create raw UDP socket");
-                ASSERT_OK_ERRNO(raw_fd);
+                if (ERRNO_IS_NEG_PRIVILEGE(raw_fd) || ERRNO_IS_NEG_NOT_SUPPORTED(raw_fd))
+                        return (void) log_tests_skipped_errno(raw_fd, "Failed to create raw UDP socket");
+                ASSERT_OK(raw_fd);
         }
 
         union sockaddr_union sa;
@@ -460,7 +497,7 @@ TEST(recvmsg_safe_port_zero) {
         msg.msg_name = &peer;
 
         /* A datagram from a regular port is let through */
-        _cleanup_close_ int sender_fd = ASSERT_OK_ERRNO(socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0));
+        _cleanup_close_ int sender_fd = ASSERT_OK(xsocket(AF_INET, SOCK_DGRAM, /* protocol= */ 0));
         ASSERT_OK_EQ_ERRNO(sendto(sender_fd, "bar", 4, /* flags= */ 0, &sa.sa, sizeof(sa.in)), (ssize_t) 4);
         ASSERT_OK_POSITIVE(fd_wait_for_event(fd, POLLIN, 5 * USEC_PER_SEC));
         msg.msg_namelen = sizeof(peer);
@@ -476,7 +513,7 @@ TEST(passfd_contents_read) {
         static const char wire_contents[] = "test contents on the wire";
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD0, pair));
 
         r = ASSERT_OK(pidref_safe_fork("(passfd_contents_read)", FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_WAIT, /* ret= */ NULL));
 
@@ -519,7 +556,7 @@ TEST(receive_nopassfd) {
         static const char wire_contents[] = "no fd passed here";
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, pair));
 
         r = ASSERT_OK(pidref_safe_fork("(receive_nopassfd)", FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_WAIT, /* ret= */ NULL));
 
@@ -553,7 +590,7 @@ TEST(send_nodata_nofd) {
         _cleanup_close_pair_ int pair[2] = EBADF_PAIR;
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, pair));
 
         r = ASSERT_OK(pidref_safe_fork("(send_nodata_nofd)", FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_WAIT, /* ret= */ NULL));
 
@@ -583,7 +620,7 @@ TEST(send_emptydata) {
         _cleanup_close_pair_ int pair[2] = EBADF_PAIR;
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, pair));
 
         r = ASSERT_OK(pidref_safe_fork("(send_emptydata)", FORK_DEATHSIG_SIGTERM|FORK_LOG|FORK_WAIT, /* ret= */ NULL));
 
@@ -616,9 +653,9 @@ TEST(flush_accept) {
         union sockaddr_union lsa;
         socklen_t l;
 
-        ASSERT_OK_ERRNO(listen_stream = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
-        ASSERT_OK_ERRNO(listen_dgram = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
-        ASSERT_OK_ERRNO(listen_seqpacket = socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
+        ASSERT_OK(listen_stream = xsocket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0));
+        ASSERT_OK(listen_dgram = xsocket(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0));
+        ASSERT_OK(listen_seqpacket = xsocket(AF_UNIX, SOCK_SEQPACKET|SOCK_NONBLOCK, /* protocol= */ 0));
 
         ASSERT_FAIL(flush_accept(listen_stream));
         ASSERT_FAIL(flush_accept(listen_dgram));
@@ -640,9 +677,9 @@ TEST(flush_accept) {
         ASSERT_FAIL(flush_accept(listen_dgram));
         ASSERT_OK(flush_accept(listen_seqpacket));
 
-        ASSERT_OK_ERRNO(connect_stream = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
-        ASSERT_OK_ERRNO(connect_dgram = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
-        ASSERT_OK_ERRNO(connect_seqpacket = socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK, 0));
+        ASSERT_OK(connect_stream = xsocket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0));
+        ASSERT_OK(connect_dgram = xsocket(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0));
+        ASSERT_OK(connect_seqpacket = xsocket(AF_UNIX, SOCK_SEQPACKET|SOCK_NONBLOCK, /* protocol= */ 0));
 
         l = sizeof(lsa);
         ASSERT_OK_ERRNO(getsockname(listen_stream, &lsa.sa, &l));
@@ -659,6 +696,127 @@ TEST(flush_accept) {
         ASSERT_OK(flush_accept(listen_stream));
         ASSERT_FAIL(flush_accept(listen_dgram));
         ASSERT_OK(flush_accept(listen_seqpacket));
+}
+
+TEST(next_datagram_size_fd) {
+        _cleanup_close_pair_ int dgram[2] = EBADF_PAIR, stream[2] = EBADF_PAIR;
+        char buf[16];
+
+        /* Datagram sockets report the size of the next datagram, including zero-length ones */
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0, dgram));
+        ASSERT_ERROR(next_datagram_size_fd(dgram[1]), EAGAIN);
+
+        ASSERT_OK_EQ_ERRNO(send(dgram[0], "hello", 5, /* flags= */ 0), (ssize_t) 5);
+        ASSERT_OK_ZERO_ERRNO(send(dgram[0], "", 0, /* flags= */ 0));
+        ASSERT_OK_EQ_ERRNO(send(dgram[0], "foo", 3, /* flags= */ 0), (ssize_t) 3);
+
+        ASSERT_OK_EQ(next_datagram_size_fd(dgram[1]), (ssize_t) 5);
+        ASSERT_OK_EQ(next_datagram_size_fd(dgram[1]), (ssize_t) 5); /* peeking does not dequeue it */
+        ASSERT_OK_EQ_ERRNO(recv(dgram[1], buf, sizeof(buf), /* flags= */ 0), (ssize_t) 5);
+        ASSERT_OK_ZERO(next_datagram_size_fd(dgram[1]));
+        ASSERT_OK_ZERO_ERRNO(recv(dgram[1], buf, sizeof(buf), /* flags= */ 0));
+        ASSERT_OK_EQ(next_datagram_size_fd(dgram[1]), (ssize_t) 3);
+        ASSERT_OK_EQ_ERRNO(recv(dgram[1], buf, sizeof(buf), /* flags= */ 0), (ssize_t) 3);
+        ASSERT_ERROR(next_datagram_size_fd(dgram[1]), EAGAIN);
+
+        /* Stream sockets do not report the real size with MSG_TRUNC, hence FIONREAD is used for them,
+         * which reports everything queued */
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, stream));
+        ASSERT_ERROR(next_datagram_size_fd(stream[1]), EAGAIN);
+
+        ASSERT_OK_EQ_ERRNO(send(stream[0], "hello", 5, /* flags= */ 0), (ssize_t) 5);
+        ASSERT_OK_EQ_ERRNO(send(stream[0], "foo", 3, /* flags= */ 0), (ssize_t) 3);
+
+        ASSERT_OK_EQ(next_datagram_size_fd(stream[1]), (ssize_t) 8);
+
+        /* Stop at the first write boundary: on some kernels FIONREAD counts partially read skbs in full.
+         * See https://github.com/torvalds/linux/commit/c1f07a7f2d47aeb9878301e7bb36bc1c2bc2be8e */
+        ASSERT_OK_EQ_ERRNO(recv(stream[1], buf, 5, /* flags= */ 0), (ssize_t) 5);
+        ASSERT_OK_EQ(next_datagram_size_fd(stream[1]), (ssize_t) 3);
+        ASSERT_OK_EQ_ERRNO(recv(stream[1], buf, sizeof(buf), /* flags= */ 0), (ssize_t) 3);
+        ASSERT_ERROR(next_datagram_size_fd(stream[1]), EAGAIN);
+}
+
+static void test_socket_dequeue_error_one(int af) {
+        union sockaddr_union sa;
+        int error;
+
+        log_info("/* %s(%s) */", __func__, af_to_name(af));
+
+        if (af == AF_INET6 && !socket_ipv6_is_enabled())
+                return (void) log_tests_skipped("IPv6 is not enabled");
+
+        /* Get a loopback port nobody listens on, by binding a socket and closing it again */
+        _cleanup_close_ int port_fd = make_loopback_udp_socket_full(af, &sa);
+        if (port_fd < 0)
+                return;
+
+        socklen_t salen = sockaddr_len(&sa);
+        _cleanup_close_ int fd = ASSERT_OK(xsocket(af, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0));
+
+        /* Bind to a port of our own while the other one is still taken, so that we don't end up connected
+         * to ourselves */
+        union sockaddr_union local = sa;
+        if (af == AF_INET)
+                local.in.sin_port = 0;
+        else
+                local.in6.sin6_port = 0;
+        ASSERT_OK_ERRNO(bind(fd, &local.sa, salen));
+        port_fd = safe_close(port_fd);
+
+        ASSERT_OK(socket_set_recverr(fd, af, true));
+        /* The kernel adds packet info ahead of the extended error, make sure we have room for that */
+        ASSERT_OK(socket_set_recvpktinfo(fd, af, true));
+        ASSERT_OK_ERRNO(connect(fd, &sa.sa, salen));
+
+        /* Nothing queued yet */
+        error = 1;
+        ASSERT_OK_ZERO(socket_dequeue_error(fd, &error));
+        ASSERT_EQ(error, 0);
+
+        /* The kernel answers the datagram with an ICMP port unreachable, which ends up in the error queue */
+        ASSERT_OK_EQ_ERRNO(send(fd, "foo", 3, /* flags= */ 0), (ssize_t) 3);
+        ASSERT_OK_POSITIVE(fd_wait_for_event(fd, POLLERR, 5 * USEC_PER_SEC));
+
+        /* Reading the pending socket error does not dequeue the error queue entry, hence the socket
+         * remains in POLLERR state */
+        ASSERT_ERROR_ERRNO(recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC), ECONNREFUSED);
+        ASSERT_OK_POSITIVE(fd_wait_for_event(fd, POLLERR, /* timeout= */ 0));
+
+        /* Queue up two more. A send() that finds the socket error of the previous one pending reports
+         * (and clears) that instead of sending anything, hence try again then. */
+        for (unsigned sent = 0; sent < 2;) {
+                ssize_t n = send(fd, "foo", 3, /* flags= */ 0);
+                if (n < 0) {
+                        ASSERT_EQ(errno, ECONNREFUSED);
+                        continue;
+                }
+
+                ASSERT_EQ(n, (ssize_t) 3);
+                sent++;
+        }
+
+        /* Dequeue the entries one by one, they might still be trickling in */
+        for (unsigned n = 0; n < 3;) {
+                error = 0;
+                if (ASSERT_OK(socket_dequeue_error(fd, &error)) == 0) {
+                        ASSERT_OK_POSITIVE(fd_wait_for_event(fd, POLLERR, 5 * USEC_PER_SEC));
+                        continue;
+                }
+
+                ASSERT_EQ(error, -ECONNREFUSED);
+                n++;
+        }
+
+        /* Now everything is gone */
+        ASSERT_OK_ZERO(socket_dequeue_error(fd, /* ret_error= */ NULL));
+        ASSERT_OK_ZERO(fd_wait_for_event(fd, POLLERR, /* timeout= */ 0));
+        ASSERT_ERROR_ERRNO(recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC), EAGAIN);
+}
+
+TEST(socket_dequeue_error) {
+        test_socket_dequeue_error_one(AF_INET);
+        test_socket_dequeue_error_one(AF_INET6);
 }
 
 TEST(ipv6_enabled) {
@@ -686,13 +844,13 @@ TEST(sockaddr_un_set_path) {
         ASSERT_NOT_NULL(j = path_join(sh, "sock"));
         ASSERT_OK(sockaddr_un_set_path(&sa.un, j));
 
-        ASSERT_OK_ERRNO(fd1 = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0));
+        ASSERT_OK(fd1 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
         ASSERT_OK_ERRNO(bind(fd1, &sa.sa, sockaddr_len(&sa)));
         ASSERT_OK_ERRNO(listen(fd1, 1));
 
         sh = unlink_and_free(sh); /* remove temporary symlink */
 
-        ASSERT_OK_ERRNO(fd2 = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0));
+        ASSERT_OK(fd2 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
         ASSERT_ERROR_ERRNO(connect(fd2, &sa.sa, sockaddr_len(&sa)), ENOENT); /* we removed the symlink, must fail */
 
         free(j);
@@ -704,10 +862,46 @@ TEST(sockaddr_un_set_path) {
         ASSERT_OK_ERRNO(connect(fd2, &sa.sa, sockaddr_len(&sa)));
 }
 
+TEST(bind_unix_path) {
+        /* bind_unix_path() must bind sockets whose path doesn't fit into sun_path. Create a directory whose
+         * path is longer than sun_path. Bind a listening socket in it via the absolute path, and a second
+         * listening socket relative to a directory fd. connect_unix_path() must connect to each socket.
+         * Binding to a filename that doesn't fit into sun_path on its own must fail with ENAMETOOLONG. */
+
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_free_ char *j = NULL, *k = NULL;
+        _cleanup_close_ int dir_fd = -EBADF, fd1 = -EBADF, fd2 = -EBADF, fd3 = -EBADF, fd4 = -EBADF, fd5 = -EBADF;
+
+        ASSERT_OK(dir_fd = mkdtemp_open("/tmp/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbXXXXXX", O_PATH, &t));
+        ASSERT_GT(strlen(t), SUN_PATH_LEN);
+
+        /* Bind via the absolute path. */
+        ASSERT_NOT_NULL(j = path_join(t, "sock"));
+        ASSERT_OK(fd1 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_OK(bind_unix_path(fd1, AT_FDCWD, j));
+        ASSERT_OK_ERRNO(listen(fd1, 1));
+
+        ASSERT_OK(fd2 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_OK(connect_unix_path(fd2, AT_FDCWD, j));
+
+        /* Bind relative to the directory fd. */
+        ASSERT_OK(fd3 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_OK(bind_unix_path(fd3, dir_fd, "sock2"));
+        ASSERT_OK_ERRNO(listen(fd3, 1));
+
+        ASSERT_OK(fd4 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_OK(connect_unix_path(fd4, dir_fd, "sock2"));
+
+        /* Bind to a filename that is too long on its own. */
+        ASSERT_NOT_NULL(k = path_join(t, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
+        ASSERT_OK(fd5 = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
+        ASSERT_ERROR(bind_unix_path(fd5, AT_FDCWD, k), ENAMETOOLONG);
+}
+
 TEST(getpeerpidref) {
         _cleanup_close_pair_ int fd[2] = EBADF_PAIR;
 
-        ASSERT_OK(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, fd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, fd));
 
         _cleanup_(pidref_done) PidRef pidref0 = PIDREF_NULL, pidref1 = PIDREF_NULL, pidref_self = PIDREF_NULL, pidref_pid1 = PIDREF_NULL;
         ASSERT_OK(getpeerpidref(fd[0], &pidref0));
@@ -725,6 +919,36 @@ TEST(getpeerpidref) {
         ASSERT_TRUE(!pidref_equal(&pidref0, &pidref_pid1));
 }
 
+TEST(getpeerpidref_reaped) {
+        _cleanup_close_pair_ int transport[2] = EBADF_PAIR;
+        _cleanup_(pidref_done) PidRef child = PIDREF_NULL, peer = PIDREF_NULL;
+        int r;
+
+        ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD0, transport));
+
+        r = ASSERT_OK(pidref_safe_fork("(peer)", FORK_LOG, &child));
+        if (r == 0) {
+                /* Create the socket pair in the child so that SO_PEERCRED refers to it. */
+                int pair[2];
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, pair));
+                ASSERT_OK_ZERO(send_one_fd(transport[1], pair[0], MSG_DONTWAIT));
+                _exit(EXIT_SUCCESS);
+        }
+
+        ASSERT_OK_ZERO(pidref_wait_for_terminate_and_check("(peer)", &child, WAIT_LOG));
+        _cleanup_close_ int fd = ASSERT_OK(receive_one_fd(transport[0], MSG_DONTWAIT));
+
+        _cleanup_close_ int pidfd = getpeerpidfd(fd);
+        if (ERRNO_IS_NEG_NOT_SUPPORTED(pidfd) || IN_SET(pidfd, -EINVAL, -ESRCH))
+                return (void) log_tests_skipped_errno(pidfd, "SO_PEERPIDFD for reaped peers not supported");
+        ASSERT_OK(pidfd);
+
+        ASSERT_OK(getpeerpidref(fd, &peer));
+        ASSERT_OK(peer.fd);
+        ASSERT_TRUE(pidref_equal(&peer, &child));
+        ASSERT_ERROR(pidref_verify(&peer), ESRCH);
+}
+
 typedef struct SocketpairThread {
         int sync_fd;
         int *fd;
@@ -736,7 +960,7 @@ static void* socketpair_thread(void *p) {
         char x;
 
         t->tid = gettid();
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, t->fd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, t->fd));
 
         /* let main thread know the socket pair exists */
         ASSERT_OK_EQ_ERRNO(write(t->sync_fd, &(const char) { 'x' }, 1), 1);
@@ -754,7 +978,7 @@ TEST(getpeerpidfd_thread) {
         int r;
 
         /* Make some doorbells for chatting with the child thread */
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, sync_fd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, sync_fd));
         t.sync_fd = sync_fd[0];
 
         _cleanup_close_ int pidfd = getpeerpidfd(sync_fd[0]);
@@ -822,6 +1046,311 @@ TEST(socket_xattr_supported) {
 
         /* A second call must agree with the first. */
         ASSERT_EQ(socket_xattr_supported(), r);
+}
+
+TEST(socket_enable_passcred_passpidfd) {
+        _cleanup_close_pair_ int fd[2] = EBADF_PAIR;
+        int r, v;
+
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, fd));
+
+        ASSERT_OK(r = socket_enable_passcred_passpidfd(fd[0]));
+        log_info("SO_PASSPIDFD supported: %s", yes_no(r > 0));
+
+        ASSERT_OK(getsockopt_int(fd[0], SOL_SOCKET, SO_PASSCRED, &v));
+        ASSERT_TRUE(v);
+
+        if (r > 0) {
+                ASSERT_OK(getsockopt_int(fd[0], SOL_SOCKET, SO_PASSPIDFD, &v));
+                ASSERT_TRUE(v);
+        }
+
+        /* The helper must not touch the other end of the socket pair */
+        ASSERT_OK(getsockopt_int(fd[1], SOL_SOCKET, SO_PASSCRED, &v));
+        ASSERT_FALSE(v);
+}
+
+typedef struct CmsgTestMessage {
+        char c;
+        struct iovec iov;
+        struct msghdr mh;
+        CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int))) control;
+} CmsgTestMessage;
+
+static void cmsg_test_message_init(CmsgTestMessage *m) {
+        *m = (CmsgTestMessage) {};
+        m->iov = IOVEC_MAKE(&m->c, sizeof(m->c));
+        m->mh = (struct msghdr) {
+                .msg_iov = &m->iov,
+                .msg_iovlen = 1,
+                .msg_control = &m->control,
+                .msg_controllen = sizeof(m->control),
+        };
+}
+
+static void send_and_recv_one_byte(int fd[2], CmsgTestMessage *m) {
+        cmsg_test_message_init(m);
+
+        ASSERT_OK_EQ_ERRNO(send(fd[1], "x", 1, 0), 1);
+        ASSERT_OK_EQ(recvmsg_safe(fd[0], &m->mh, MSG_DONTWAIT), 1);
+}
+
+TEST(cmsg_get_pidref) {
+        _cleanup_(pidref_done) PidRef self = PIDREF_NULL;
+        _cleanup_close_pair_ int fd[2] = EBADF_PAIR;
+        CmsgTestMessage m;
+        int r, *p;
+
+        ASSERT_OK(pidref_set_self(&self));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, fd));
+
+        /* Without SO_PASSCRED there are no credentials attached. Enable SO_PASSPIDFD though (if supported),
+         * so that we can check the pidfd is left untouched in the message on failure. */
+        bool passpidfd = setsockopt_int(fd[0], SOL_SOCKET, SO_PASSPIDFD, /* value= */ true) >= 0;
+
+        send_and_recv_one_byte(fd, &m);
+        {
+                _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL;
+                ASSERT_ERROR(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL), ENODATA);
+                ASSERT_FALSE(pidref_is_set(&pidref));
+        }
+        p = CMSG_FIND_DATA(&m.mh, SOL_SOCKET, SCM_PIDFD, int);
+        if (passpidfd) {
+                /* On failure the pidfd must remain in the message */
+                ASSERT_NOT_NULL(p);
+                ASSERT_OK(*p);
+        } else
+                ASSERT_NULL(p);
+        cmsg_close_all(&m.mh);
+
+        ASSERT_OK(r = socket_enable_passcred_passpidfd(fd[0]));
+        ASSERT_EQ(r > 0, passpidfd);
+
+        /* Request a PidRef */
+        send_and_recv_one_byte(fd, &m);
+        {
+                _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL, again = PIDREF_NULL;
+                struct ucred ucred = UCRED_INVALID;
+                ASSERT_OK_EQ(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, &ucred), passpidfd);
+
+                ASSERT_EQ(pidref.pid, getpid_cached());
+                ASSERT_EQ(ucred.pid, getpid_cached());
+                ASSERT_EQ(ucred.uid, getuid());
+                ASSERT_EQ(ucred.gid, getgid());
+                ASSERT_TRUE(pidref_equal(&pidref, &self));
+
+                if (passpidfd) {
+                        ASSERT_OK(pidref.fd);
+
+                        /* The pidfd must have been taken out of the message… */
+                        p = CMSG_FIND_DATA(&m.mh, SOL_SOCKET, SCM_PIDFD, int);
+                        ASSERT_NOT_NULL(p);
+                        ASSERT_EQ(*p, -EBADF);
+
+                        /* … and hence a second call must not find it anymore */
+                        ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, /* flags= */ 0, &again, /* ret_ucred= */ NULL));
+                        ASSERT_EQ(again.pid, getpid_cached());
+                        ASSERT_LT(again.fd, 0);
+                } else
+                        ASSERT_LT(pidref.fd, 0);
+        }
+        cmsg_close_all(&m.mh);
+
+        /* CMSG_PIDREF_ALLOW_PID_ONLY must not make a difference if a valid pidfd is attached */
+        send_and_recv_one_byte(fd, &m);
+        {
+                _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL;
+                r = cmsg_get_pidref(&m.mh, CMSG_PIDREF_ALLOW_PID_ONLY, &pidref, /* ret_ucred= */ NULL);
+                ASSERT_OK_EQ(r, passpidfd);
+                ASSERT_TRUE(pidref_equal(&pidref, &self));
+                if (passpidfd)
+                        ASSERT_OK(pidref.fd);
+                else
+                        ASSERT_LT(pidref.fd, 0);
+        }
+        cmsg_close_all(&m.mh);
+
+        /* Don't request a PidRef: the pidfd must be closed and taken out of the message nonetheless */
+        send_and_recv_one_byte(fd, &m);
+        {
+                struct ucred ucred = UCRED_INVALID;
+                ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, /* flags= */ 0, /* ret_pidref= */ NULL, &ucred));
+                ASSERT_EQ(ucred.pid, getpid_cached());
+
+                p = CMSG_FIND_DATA(&m.mh, SOL_SOCKET, SCM_PIDFD, int);
+                if (passpidfd) {
+                        ASSERT_NOT_NULL(p);
+                        ASSERT_EQ(*p, -EBADF);
+                } else
+                        ASSERT_NULL(p);
+        }
+
+        /* Turn off SO_PASSPIDFD again, to exercise the PID-only path also on kernels supporting it */
+        if (passpidfd) {
+                ASSERT_OK(setsockopt_int(fd[0], SOL_SOCKET, SO_PASSPIDFD, /* value= */ false));
+
+                send_and_recv_one_byte(fd, &m);
+
+                _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL;
+                ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL));
+                ASSERT_EQ(pidref.pid, getpid_cached());
+                ASSERT_LT(pidref.fd, 0);
+                ASSERT_NULL(CMSG_FIND_DATA(&m.mh, SOL_SOCKET, SCM_PIDFD, int));
+        }
+
+        /* Finally, synthesize a message where the kernel couldn't allocate a pidfd for the sender, and
+         * hence passed an error in SCM_PIDFD instead */
+        cmsg_test_message_init(&m);
+
+        struct cmsghdr *cmsg = ASSERT_PTR(CMSG_FIRSTHDR(&m.mh));
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_CREDENTIALS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+        *CMSG_TYPED_DATA(cmsg, struct ucred) = (struct ucred) {
+                .pid = getpid_cached(),
+                .uid = getuid(),
+                .gid = getgid(),
+        };
+
+        cmsg = ASSERT_PTR(CMSG_NXTHDR(&m.mh, cmsg));
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_PIDFD;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        *CMSG_TYPED_DATA(cmsg, int) = -ESRCH;
+
+        {
+                _cleanup_(pidref_done) PidRef pidref = PIDREF_NULL;
+                ASSERT_ERROR(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL), ESRCH);
+                ASSERT_FALSE(pidref_is_set(&pidref));
+                ASSERT_EQ(*CMSG_TYPED_DATA(cmsg, int), -ESRCH);
+
+                /* If no PidRef is requested the error doesn't matter */
+                struct ucred ucred = UCRED_INVALID;
+                ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, /* flags= */ 0, /* ret_pidref= */ NULL, &ucred));
+                ASSERT_EQ(ucred.pid, getpid_cached());
+                ASSERT_EQ(*CMSG_TYPED_DATA(cmsg, int), -ESRCH);
+
+                /* Older kernels report a reaped sender as -EINVAL, which must be normalized to -ESRCH */
+                *CMSG_TYPED_DATA(cmsg, int) = -EINVAL;
+                ASSERT_ERROR(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL), ESRCH);
+                ASSERT_FALSE(pidref_is_set(&pidref));
+                ASSERT_EQ(*CMSG_TYPED_DATA(cmsg, int), -EINVAL);
+
+                /* Other errors are propagated as they are */
+                *CMSG_TYPED_DATA(cmsg, int) = -EMFILE;
+                ASSERT_ERROR(cmsg_get_pidref(&m.mh, /* flags= */ 0, &pidref, /* ret_ucred= */ NULL), EMFILE);
+                ASSERT_FALSE(pidref_is_set(&pidref));
+
+                /* With CMSG_PIDREF_ALLOW_PID_ONLY any pidfd allocation error yields a PID-only PidRef */
+                int error;
+                FOREACH_ARGUMENT(error, -ESRCH, -EINVAL, -EMFILE) {
+                        _cleanup_(pidref_done) PidRef pid_only = PIDREF_NULL;
+
+                        *CMSG_TYPED_DATA(cmsg, int) = error;
+                        ASSERT_OK_ZERO(cmsg_get_pidref(
+                                        &m.mh,
+                                        CMSG_PIDREF_ALLOW_PID_ONLY,
+                                        &pid_only,
+                                        /* ret_ucred= */ NULL));
+                        ASSERT_EQ(pid_only.pid, getpid_cached());
+                        ASSERT_LT(pid_only.fd, 0);
+                        ASSERT_EQ(*CMSG_TYPED_DATA(cmsg, int), error);
+                }
+        }
+
+        /* Only a genuinely absent SCM_PIDFD permits opening a pidfd by PID, not a kernel error,
+         * an already consumed descriptor, or truncated control data. */
+        CmsgPidRefFlags flags = CMSG_PIDREF_ALLOW_PID_ONLY|CMSG_PIDREF_TRY_PIDFD_OPEN;
+        _cleanup_(pidref_done) PidRef sender = PIDREF_NULL;
+        int error;
+        FOREACH_ARGUMENT(error, -ESRCH, -EMFILE, -EBADF) {
+                *CMSG_TYPED_DATA(cmsg, int) = error;
+                ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, flags, &sender, /* ret_ucred= */ NULL));
+                ASSERT_LT(sender.fd, 0);
+        }
+
+        m.mh.msg_controllen = CMSG_SPACE(sizeof(struct ucred));
+        m.mh.msg_flags = MSG_CTRUNC;
+        ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, flags, &sender, /* ret_ucred= */ NULL));
+        ASSERT_LT(sender.fd, 0);
+
+        m.mh.msg_flags = 0;
+        ASSERT_OK_ZERO(cmsg_get_pidref(&m.mh, CMSG_PIDREF_ALLOW_PID_ONLY, &sender, /* ret_ucred= */ NULL));
+        ASSERT_LT(sender.fd, 0);
+        ASSERT_OK_POSITIVE(cmsg_get_pidref(&m.mh, flags, &sender, /* ret_ucred= */ NULL));
+        ASSERT_EQ(sender.pid, getpid_cached());
+        ASSERT_OK_POSITIVE(pidref_verify(&sender));
+}
+
+static bool passrights_supported(void) {
+        _cleanup_close_ int fd = ASSERT_OK(xsocket(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0));
+        int v, r;
+
+        r = getsockopt_int(fd, SOL_SOCKET, SO_PASSRIGHTS, &v);
+        if (r == -ENOPROTOOPT)
+                return false;
+        ASSERT_OK(r);
+        return true;
+}
+
+static void check_passrights(int fd, bool expected) {
+        int v;
+
+        ASSERT_OK(getsockopt_int(fd, SOL_SOCKET, SO_PASSRIGHTS, &v));
+        ASSERT_EQ(!!v, expected);
+}
+
+static void check_send_one_fd(int sender, int receiver, bool expected) {
+        _cleanup_close_ int fd = ASSERT_OK_ERRNO(eventfd(0, EFD_CLOEXEC));
+
+        if (!expected) {
+                ASSERT_ERROR(send_one_fd(sender, fd, MSG_DONTWAIT), EPERM);
+                return;
+        }
+
+        ASSERT_OK_ZERO(send_one_fd(sender, fd, MSG_DONTWAIT));
+        safe_close(ASSERT_OK(receive_one_fd(receiver, MSG_DONTWAIT)));
+}
+
+TEST(xsocket_passrights) {
+        _cleanup_close_ int fd = -EBADF;
+
+        if (!passrights_supported())
+                return (void) log_tests_skipped("SO_PASSRIGHTS is not supported");
+
+        fd = ASSERT_OK(xsocket(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0));
+        check_passrights(fd, /* expected= */ false);
+        fd = safe_close(fd);
+
+        fd = ASSERT_OK(xsocket_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD));
+        check_passrights(fd, /* expected= */ true);
+}
+
+TEST(xsocketpair_passrights) {
+        static const struct {
+                XSocketFlags flags;
+                bool accept0, accept1;
+        } table[] = {
+                { 0,                  false, false },
+                { XSOCKET_ACCEPT_FD0, true,  false },
+                { XSOCKET_ACCEPT_FD1, false, true  },
+                { XSOCKET_ACCEPT_FD,  true,  true  },
+        };
+
+        if (!passrights_supported())
+                return (void) log_tests_skipped("SO_PASSRIGHTS is not supported");
+
+        FOREACH_ELEMENT(t, table) {
+                _cleanup_close_pair_ int pair[2] = EBADF_PAIR;
+
+                ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, t->flags, pair));
+                check_passrights(pair[0], t->accept0);
+                check_passrights(pair[1], t->accept1);
+
+                /* Whether fds can be sent is decided by the receiving end. */
+                check_send_one_fd(pair[1], pair[0], t->accept0);
+                check_send_one_fd(pair[0], pair[1], t->accept1);
+        }
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

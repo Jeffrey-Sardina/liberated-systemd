@@ -268,6 +268,16 @@ TEST(replace_env) {
         test_replace_env2(/* extended= */ true);
 }
 
+TEST(replace_env_many_substitutions) {
+        _cleanup_free_ char *format = NULL, *expected = NULL, *result = NULL;
+        const size_t n = 64 * 1024;
+
+        ASSERT_NOT_NULL(format = strrep("a${X}$$", n));
+        ASSERT_NOT_NULL(expected = strrep("avalue$", n));
+        ASSERT_OK(replace_env(format, STRV_MAKE("X=value"), /* flags= */ 0, &result));
+        ASSERT_STREQ(result, expected);
+}
+
 TEST(replace_env_argv) {
         const char *env[] = {
                 "FOO=BAR BAR",
@@ -596,6 +606,66 @@ TEST(replace_env_argv_unterminated) {
         /* Trailing bare unset variable after a literal word. */
         ASSERT_OK(replace_env_argv(STRV_MAKE("hello", "$THIS_IS_UNSET"), STRV_MAKE("FOO=BAR"), &d, /* ret_unset_variables= */ NULL, /* ret_bad_variables= */ NULL));
         ASSERT_STRV_EQ_SET(d, "hello");
+}
+
+TEST(secure_getenv_bool_default) {
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL"));
+        ASSERT_TRUE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_FALSE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "no", /* overwrite= */ true));
+        ASSERT_FALSE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "yes", /* overwrite= */ true));
+        ASSERT_TRUE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "waldo", /* overwrite= */ true));
+        ASSERT_TRUE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_FALSE(secure_getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL"));
+}
+
+TEST(getenv_bool_default) {
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL"));
+        ASSERT_TRUE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_FALSE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "no", /* overwrite= */ true));
+        ASSERT_FALSE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "yes", /* overwrite= */ true));
+        ASSERT_TRUE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL", "waldo", /* overwrite= */ true));
+        ASSERT_TRUE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ true));
+        ASSERT_FALSE(getenv_bool_default("TEST_GETENV_BOOL", /* default_value= */ false));
+
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL"));
+}
+
+DEFINE_PRIVATE_SECURE_GETENV_BOOL_CACHED(cached_test_bool_secure, "TEST_GETENV_BOOL_CACHED", true);
+
+TEST(secure_getenv_bool_cached) {
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL_CACHED", "0", /* overwrite= */ true));
+        ASSERT_FALSE(cached_test_bool_secure());
+
+        /* Changing the environment variable after the first call has no effect, the result is cached */
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL_CACHED", "1", /* overwrite= */ true));
+        ASSERT_FALSE(cached_test_bool_secure());
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL_CACHED"));
+        ASSERT_FALSE(cached_test_bool_secure());
+}
+
+DEFINE_PRIVATE_GETENV_BOOL_CACHED(cached_test_bool, "TEST_GETENV_BOOL_CACHED_INSECURE", false);
+
+TEST(getenv_bool_cached) {
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL_CACHED_INSECURE", "1", /* overwrite= */ true));
+        ASSERT_TRUE(cached_test_bool());
+
+        /* Changing the environment variable after the first call has no effect, the result is cached */
+        ASSERT_OK_ERRNO(setenv("TEST_GETENV_BOOL_CACHED_INSECURE", "0", /* overwrite= */ true));
+        ASSERT_TRUE(cached_test_bool());
+        ASSERT_OK_ERRNO(unsetenv("TEST_GETENV_BOOL_CACHED_INSECURE"));
+        ASSERT_TRUE(cached_test_bool());
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

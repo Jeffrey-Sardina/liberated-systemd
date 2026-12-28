@@ -1,0 +1,1418 @@
+<?xml version='1.0'?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+  "http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd">
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<refentry id="sysupdate.transfer" conditional='ENABLE_SYSUPDATE'
+          xmlns:xi="http://www.w3.org/2001/XInclude">
+
+  <refentryinfo>
+    <title>sysupdate.transfer</title>
+    <productname>systemd</productname>
+  </refentryinfo>
+
+  <refmeta>
+    <refentrytitle>sysupdate.transfer</refentrytitle>
+    <manvolnum>5</manvolnum>
+  </refmeta>
+
+  <refnamediv>
+    <refname>sysupdate.transfer</refname>
+    <refname>sysupdate.d</refname>
+    <refpurpose>Transfer Definition Files for Automatic Updates</refpurpose>
+  </refnamediv>
+
+  <refsynopsisdiv>
+    <para><simplelist>
+      <member><filename>/etc/sysupdate.d/*.transfer</filename></member>
+      <member><filename>/run/sysupdate.d/*.transfer</filename></member>
+      <member><filename>/usr/local/lib/sysupdate.d/*.transfer</filename></member>
+      <member><filename>/usr/lib/sysupdate.d/*.transfer</filename></member>
+    </simplelist></para>
+
+    <para><simplelist>
+      <member><filename>/etc/sysupdate.<replaceable>component</replaceable>.d/*.transfer</filename></member>
+      <member><filename>/run/sysupdate.<replaceable>component</replaceable>.d/*.transfer</filename></member>
+      <member><filename>/usr/lib/sysupdate.<replaceable>component</replaceable>.d/*.transfer</filename></member>
+    </simplelist></para>
+  </refsynopsisdiv>
+
+  <refsect1>
+    <title>Description</title>
+
+    <para>These files describe how specific resources on the local system shall be updated from a remote
+    source.
+    Each such file defines one such transfer: typically a remote HTTP/HTTPS resource as source; and a local
+    file, directory or partition as target.
+    This may be used as a simple, automatic, atomic update mechanism for the OS itself, for containers,
+    portable services or system extension images — but in fact may be used to update any kind of file from a
+    remote source.</para>
+
+    <para>The
+    <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+    command reads these files and uses them to determine which local resources should be updated, and then
+    executes the update. Transfer definitions for components may also be acquired dynamically from component
+    providers, see
+    <citerefentry><refentrytitle>sysupdate.component</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</para>
+
+    <para>Both the remote HTTP/HTTPS source and the local target typically exist in multiple, concurrent
+    versions, in order to implement flexible update schemes, e.g. A/B updating (or a superset thereof,
+    e.g. A/B/C, A/B/C/D, …).</para>
+
+    <para>Each <filename>*.transfer</filename> file defines one transfer, i.e. describes one resource to
+    update.
+    Typically, multiple of these files (i.e. multiple of such transfers) are defined together, and
+    are bound together by a common version identifier in order to update multiple resources at once on each
+    update operation, for example to update a kernel, a root file system and a Verity partition in a single,
+    combined, synchronized operation, so that only a combined update of all three together constitutes a
+    complete update.
+    We'll call such a collection of transfers a target.
+    <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+    always operates on a single target.</para>
+
+    <para>Transfers may be grouped together into sets that can be individually enabled or disabled by the
+    system administrator, called "Optional Features":
+    <citerefentry><refentrytitle>sysupdate.feature</refentrytitle><manvolnum>5</manvolnum></citerefentry>.
+    </para>
+
+    <para>Each <filename>*.transfer</filename> file contains three sections: [Transfer], [Source] and [Target].</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Basic Mode of Operation</title>
+
+    <para>Disk-image based OS updates typically consist of multiple different resources that need to be
+    updated together, for example a secure OS update might consist of a root file system image to drop into a
+    partition, a matching Verity integrity data partition image, and a kernel image prepared to boot into the
+    combination of the two partitions. The first two resources are files that are downloaded and placed in a
+    disk partition, the latter is a file that is downloaded and placed in a regular file in the boot file
+    system (e.g. EFI system partition). Hence, during an update of a hypothetical operating system "foobarOS"
+    to a hypothetical version 47 the following operations should take place:</para>
+
+    <orderedlist>
+      <listitem><para>A file <literal>https://download.example.com/foobarOS_47.root.xz</literal> should be
+      downloaded, decompressed and written to a previously unused partition with GPT partition type UUID
+      4f68bce3-e8cd-4db1-96e7-fbcaf984b709 for x86-64, as per <ulink
+      url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2
+      Discoverable Partitions Specification</ulink>.</para></listitem>
+
+      <listitem><para>Similarly, a file <literal>https://download.example.com/foobarOS_47.verity.xz</literal>
+      should be downloaded, decompressed and written to a previously empty partition with GPT partition type
+      UUID of 2c7357ed-ebd2-46d9-aec1-23d437ec2bf5 (i.e. the partition type for Verity integrity information
+      for x86-64 root file systems).</para></listitem>
+
+      <listitem><para>Finally, a file <literal>https://download.example.com/foobarOS_47.efi</literal> (a
+      unified kernel, as per <ulink url="https://uapi-group.org/specifications/specs/boot_loader_specification">UAPI.1 Boot Loader
+      Specification</ulink> Type #2) should be downloaded, decompressed and written to the $BOOT file system,
+      i.e. to <filename>EFI/Linux/foobarOS_47.efi</filename> in the ESP or XBOOTLDR partition.</para></listitem>
+    </orderedlist>
+
+    <para>The version-independent generalization of this would be (using the special marker
+    <literal>@v</literal> as wildcard for the version identifier):</para>
+
+    <orderedlist>
+      <listitem><para>A transfer of a file <literal>https://download.example.com/foobarOS_@v.root.xz</literal>
+      → a local, previously empty GPT partition of type 4f68bce3-e8cd-4db1-96e7-fbcaf984b709, with the label to
+      be set to <literal>foobarOS_@v</literal>.</para></listitem>
+
+      <listitem><para>A transfer of a file <literal>https://download.example.com/foobarOS_@v.verity.xz</literal>
+      → a local, previously empty GPT partition of type 2c7357ed-ebd2-46d9-aec1-23d437ec2bf5, with the label to be
+      set to <literal>foobarOS_@v_verity</literal>.</para></listitem>
+
+      <listitem><para>A transfer of a file <literal>https://download.example.com/foobarOS_@v.efi</literal>
+      → a local file <filename>$BOOT/EFI/Linux/foobarOS_@v.efi</filename>.</para></listitem>
+    </orderedlist>
+
+    <para>An update can only complete if the relevant URLs provide their resources for the same version,
+    i.e. for the same value of <literal>@v</literal>.</para>
+
+    <para>The above may be translated into three <filename>*.transfer</filename> files in
+    <filename>sysupdate.d/</filename>, one for each resource to transfer. The <filename>*.transfer</filename>
+    files configure the type of download, and what place to write the download to (i.e. whether to a
+    partition or a file in the file system). Most importantly these files contain the URL, partition name and
+    filename patterns shown above that describe how these resources are called on the source and how they
+    shall be called on the target.</para>
+
+    <para>In order to enumerate available versions and figuring out candidates to update to, a mechanism is
+    necessary to list suitable files:</para>
+
+    <itemizedlist>
+      <listitem><para>For partitions: the surrounding GPT partition table contains a list of defined
+      partitions, including a partition type UUID and a partition label (in this scheme the partition label
+      plays a role for the partition similar to the filename for a regular file).</para></listitem>
+
+      <listitem><para>For regular files: the directory listing of the directory the files are contained in
+      provides a list of existing files in a straightforward way.</para></listitem>
+
+      <listitem><para>For HTTP/HTTPS sources a simple scheme is used: a manifest file
+      <filename>SHA256SUMS</filename>, following the format defined by <citerefentry
+      project='man-pages'><refentrytitle>sha256sum</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+      lists file names and their SHA256 hashes. Alternatively, a <filename>Uapi16Manifest</filename> file
+      following the <ulink url="https://uapi-group.org/specifications/specs/file_manifest/">UAPI.16 File
+      Manifest</ulink> specification may be used, see <varname>ManifestFormat=</varname>
+      below.</para></listitem>
+    </itemizedlist>
+
+    <para>Transfers are done in the alphabetical order of the <filename>.transfer</filename> file names they are
+    defined in. First, the resource data is downloaded directly into a target file/directory/partition. Once
+    this is completed for all defined transfers, in a second step the files/directories/partitions are
+    renamed to their final names as defined by the target <varname>MatchPattern=</varname>, again in the
+    order the <filename>.transfer</filename> transfer file names dictate. This step is not atomic, however it is
+    guaranteed to be executed strictly in order with suitable disk synchronization in place. Typically, when
+    updating an OS one of the transfers defines the entry point when booting. Thus it is generally a good idea
+    to order the resources via the transfer configuration file names so that the entry point is written
+    last, ensuring that any abnormal termination does not leave an entry point around whose backing is not
+    established yet. In the example above it would hence make sense to establish the EFI kernel image last
+    and thus give its transfer configuration file the alphabetically last name.</para>
+
+    <para>See below for an extended, more specific example based on the above.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Resource Types</title>
+
+    <para>Each transfer file defines one source resource to transfer to one target resource. The following
+    resource types are supported:</para>
+
+    <orderedlist>
+
+      <listitem><para>Resources of type <literal>url-file</literal> encapsulate a file on a web server,
+      referenced via a HTTP or HTTPS URL, or a resource offered by a local resource provider service,
+      referenced via a <literal>provider:</literal> URL (see <varname>Path=</varname> below). When an update
+      takes place, the file is downloaded and decompressed and then written to the target file or
+      partition. This resource type is only available for sources, not for targets. The list of available
+      versions of resources of this type is encoded in <filename>SHA256SUMS</filename> manifest files,
+      accompanied by <filename>SHA256SUMS.gpg</filename> detached signatures.</para></listitem>
+
+      <listitem><para>The <literal>url-tar</literal> resource type is similar, but the file must be a
+      <filename>.tar</filename> archive. When an update takes place, the file is decompressed and unpacked
+      into a directory or btrfs subvolume. This resource type is only available for sources, not for
+      targets. Just like <literal>url-file</literal>, <literal>url-tar</literal> version enumeration makes
+      use of <filename>SHA256SUMS</filename> files, authenticated via
+      <filename>SHA256SUMS.gpg</filename>.</para></listitem>
+
+      <listitem><para>The <literal>regular-file</literal> resource type encapsulates a local regular file on
+      disk. During updates the file is uncompressed and written to the target file or partition. This
+      resource type is available both as source and as target. When updating no integrity or authentication
+      verification is done for resources of this type.</para></listitem>
+
+      <listitem><para>The <literal>partition</literal> resource type is similar to
+      <literal>regular-file</literal>, and encapsulates a GPT partition on disk. When updating, the partition
+      must exist already, and have the correct GPT partition type. A partition whose GPT partition label is
+      set to <literal>_empty</literal> is considered empty, and a candidate to place a newly downloaded
+      resource in. The GPT partition label is used to store version information, once a partition is
+      updated. This resource type is only available for target resources.</para></listitem>
+
+      <listitem><para>The <literal>tar</literal> resource type encapsulates local <filename>.tar</filename>
+      archive files. When an update takes place, the files are uncompressed and unpacked into a target
+      directory or btrfs subvolume. Behaviour of <literal>tar</literal> and <literal>url-tar</literal> is
+      generally similar, but the latter downloads from remote sources, and does integrity and authentication
+      checks while the former does not. The <literal>tar</literal> resource type is only available for source
+      resources.</para></listitem>
+
+      <listitem><para>The <literal>directory</literal> resource type encapsulates local directory trees. This
+      type is available both for source and target resources. If an update takes place on a source resource
+      of this type, a recursive copy of the directory is done.</para></listitem>
+
+      <listitem><para>The <literal>subvolume</literal> resource type is identical to
+      <literal>directory</literal>, except when used as the target, in which case the file tree is placed in
+      a btrfs subvolume instead of a plain directory, if the backing file system supports it (i.e. is
+      btrfs).</para></listitem>
+    </orderedlist>
+
+    <para>As already indicated, only a subset of source and target resource type combinations are
+    supported:</para>
+
+    <table>
+      <title>Resource Types</title>
+
+      <tgroup cols='3' align='left' colsep='1' rowsep='1'>
+        <colspec colname="name" />
+        <colspec colname="explanation" />
+
+        <thead>
+          <row>
+            <entry>Identifier</entry>
+            <entry>Description</entry>
+            <entry>Usable as Source</entry>
+            <entry>When Used as Source: Compatible Targets</entry>
+            <entry>When Used as Source: Integrity + Authentication</entry>
+            <entry>When Used as Source: Decompression</entry>
+            <entry>Usable as Target</entry>
+            <entry>When Used as Target: Compatible Sources</entry>
+          </row>
+        </thead>
+
+        <tbody>
+          <row>
+            <entry><constant>url-file</constant></entry>
+            <entry>HTTP/HTTPS files</entry>
+            <entry>yes</entry>
+            <entry><constant>regular-file</constant>, <constant>partition</constant></entry>
+            <entry>yes</entry>
+            <entry>yes</entry>
+            <entry>no</entry>
+            <entry>-</entry>
+          </row>
+
+          <row>
+            <entry><constant>url-tar</constant></entry>
+            <entry>HTTP/HTTPS <filename>.tar</filename> archives</entry>
+            <entry>yes</entry>
+            <entry><constant>directory</constant>, <constant>subvolume</constant></entry>
+            <entry>yes</entry>
+            <entry>yes</entry>
+            <entry>no</entry>
+            <entry>-</entry>
+          </row>
+
+          <row>
+            <entry><constant>regular-file</constant></entry>
+            <entry>Local files</entry>
+            <entry>yes</entry>
+            <entry><constant>regular-file</constant>, <constant>partition</constant></entry>
+            <entry>no</entry>
+            <entry>yes</entry>
+            <entry>yes</entry>
+            <entry><constant>url-file</constant>, <constant>regular-file</constant></entry>
+          </row>
+
+          <row>
+            <entry><constant>partition</constant></entry>
+            <entry>Local GPT partitions</entry>
+            <entry>no</entry>
+            <entry>-</entry>
+            <entry>-</entry>
+            <entry>-</entry>
+            <entry>yes</entry>
+            <entry><constant>url-file</constant>, <constant>regular-file</constant></entry>
+          </row>
+
+          <row>
+            <entry><constant>tar</constant></entry>
+            <entry>Local <filename>.tar</filename> archives</entry>
+            <entry>yes</entry>
+            <entry><constant>directory</constant>, <constant>subvolume</constant></entry>
+            <entry>no</entry>
+            <entry>yes</entry>
+            <entry>no</entry>
+            <entry>-</entry>
+          </row>
+
+          <row>
+            <entry><constant>directory</constant></entry>
+            <entry>Local directories</entry>
+            <entry>yes</entry>
+            <entry><constant>directory</constant>, <constant>subvolume</constant></entry>
+            <entry>no</entry>
+            <entry>no</entry>
+            <entry>yes</entry>
+            <entry><constant>url-tar</constant>, <constant>tar</constant>, <constant>directory</constant>, <constant>subvolume</constant></entry>
+          </row>
+
+          <row>
+            <entry><constant>subvolume</constant></entry>
+            <entry>Local btrfs subvolumes</entry>
+            <entry>yes</entry>
+            <entry><constant>directory</constant>, <constant>subvolume</constant></entry>
+            <entry>no</entry>
+            <entry>no</entry>
+            <entry>yes</entry>
+            <entry><constant>url-tar</constant>, <constant>tar</constant>, <constant>directory</constant>, <constant>subvolume</constant></entry>
+          </row>
+
+        </tbody>
+      </tgroup>
+    </table>
+
+    <para>The <filename>SHA256SUMS</filename> manifest files used by <literal>url-file</literal> and
+    <literal>url-tar</literal> resource types follow the usual file format generated by GNU's <citerefentry
+    project='man-pages'><refentrytitle>sha256sum</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+    tool. It is recommended to use <option>--binary</option> mode, even if that has no real effect on Linux
+    systems. The listing should only contain ASCII characters. Entries are usually plain file names, but may
+    also be relative subpaths (e.g., <literal>foo_1/bar.efi</literal>). Absolute paths, non-normalized paths
+    containing <literal>./</literal>, <literal>../</literal>, or <literal>//</literal> components, and
+    entries containing a <literal>%</literal> character are rejected. If the <filename>SHA256SUMS</filename>
+    listing contains a special file <literal>BEST-BEFORE-YYYY-MM-DD</literal> (with the year, month, day
+    filled in), then the file listing will not be considered valid past the specified date, and the transfer
+    will fail in such a case. This may be used to detect "freshness" of the manifest file.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Match Patterns</title>
+
+    <para>Both the source and target resources typically exist in multiple versions concurrently. An update
+    operation is done whenever the newest of the source versions is newer than the newest of the target
+    versions. To determine the newest version of the resources a directory listing, partition listing or
+    manifest listing is used, a subset of qualifying entries selected from that, and the version identifier
+    extracted from the file names or partition labels of these selected entries. Subset selection and
+    extraction of the version identifier (plus potentially other metadata) is done via match patterns,
+    configured in <varname>MatchPattern=</varname> in the [Source] and [Target] sections. These patterns are
+    strings that describe how files or partitions are named, with named wildcards for specific fields such as
+    the version identifier. The following wildcards are defined:</para>
+
+    <table>
+      <title>Match Pattern Wildcards</title>
+
+      <tgroup cols='2' align='left' colsep='1' rowsep='1'>
+        <colspec colname="name" />
+        <colspec colname="explanation" />
+
+        <thead>
+          <row>
+            <entry>Wildcard</entry>
+            <entry>Description</entry>
+            <entry>Format</entry>
+            <entry>Notes</entry>
+          </row>
+        </thead>
+
+        <tbody>
+          <row>
+            <entry><literal>@v</literal></entry>
+            <entry>Version identifier</entry>
+            <entry>Valid version string</entry>
+            <entry>Mandatory</entry>
+          </row>
+
+          <row>
+            <entry><literal>@u</literal></entry>
+            <entry>GPT partition UUID</entry>
+            <entry>Valid 128-Bit UUID string</entry>
+            <entry>Only relevant if target resource type chosen as <constant>partition</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@f</literal></entry>
+            <entry>GPT partition flags</entry>
+            <entry>Formatted hexadecimal integer</entry>
+            <entry>Only relevant if target resource type chosen as <constant>partition</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@a</literal></entry>
+            <entry>GPT partition flag NoAuto</entry>
+            <entry>Either <literal>0</literal> or <literal>1</literal></entry>
+            <entry>Controls NoAuto bit of the GPT partition flags, as per <ulink url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2 Discoverable Partitions Specification</ulink>; only relevant if target resource type chosen as <constant>partition</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@g</literal></entry>
+            <entry>GPT partition flag GrowFileSystem</entry>
+            <entry>Either <literal>0</literal> or <literal>1</literal></entry>
+            <entry>Controls GrowFileSystem bit of the GPT partition flags, as per <ulink url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2 Discoverable Partitions Specification</ulink>; only relevant if target resource type chosen as <constant>partition</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@r</literal></entry>
+            <entry>Read-only flag</entry>
+            <entry>Either <literal>0</literal> or <literal>1</literal></entry>
+            <entry>Controls ReadOnly bit of the GPT partition flags, as per <ulink url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2 Discoverable Partitions Specification</ulink> and other output read-only flags, see <varname>ReadOnly=</varname> below</entry>
+          </row>
+
+          <row>
+            <entry><literal>@t</literal></entry>
+            <entry>File modification time</entry>
+            <entry>Formatted decimal integer, μs since UNIX epoch Jan 1st 1970</entry>
+            <entry>Only relevant if target resource type chosen as <constant>regular-file</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@m</literal></entry>
+            <entry>File access mode</entry>
+            <entry>Formatted octal integer, in UNIX fashion</entry>
+            <entry>Only relevant if target resource type chosen as <constant>regular-file</constant></entry>
+          </row>
+
+          <row>
+            <entry><literal>@s</literal></entry>
+            <entry>File size after decompression</entry>
+            <entry>Formatted decimal integer</entry>
+            <entry>Useful for measuring progress and to improve partition allocation logic</entry>
+          </row>
+
+          <row>
+            <entry><literal>@d</literal></entry>
+            <entry>Tries done</entry>
+            <entry>Formatted decimal integer</entry>
+            <entry>Useful when operating with kernel image files, as per <ulink url="https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT">Automatic Boot Assessment</ulink></entry>
+          </row>
+
+          <row>
+            <entry><literal>@l</literal></entry>
+            <entry>Tries left</entry>
+            <entry>Formatted decimal integer</entry>
+            <entry>Useful when operating with kernel image files, as per <ulink url="https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT">Automatic Boot Assessment</ulink></entry>
+          </row>
+
+          <row>
+            <entry><literal>@h</literal></entry>
+            <entry>SHA256 hash of compressed file</entry>
+            <entry>64 hexadecimal characters</entry>
+            <entry>The SHA256 hash of the compressed file; not useful for <constant>url-file</constant> or <constant>url-tar</constant> where the SHA256 hash is already included in the manifest file anyway</entry>
+          </row>
+        </tbody>
+      </tgroup>
+    </table>
+
+    <para>Of these wildcards only <literal>@v</literal> must be present in a valid pattern, all other
+    wildcards are optional. Each wildcard may be used at most once in each pattern. A typical wildcard
+    matching a file system source image could be <literal>MatchPattern=foobar_@v.raw.xz</literal>, i.e. any file
+    whose name begins with <literal>foobar_</literal>, followed by a version ID and suffixed by
+    <literal>.raw.xz</literal>.</para>
+
+    <para>A source <varname>MatchPattern=</varname> may additionally be prefixed with
+    <literal>**/</literal>. It can not contain <literal>**/</literal> anywhere else nor further
+    subdirectories in the rest of the pattern. This prefix matches any number of nested subdirectories or
+    none, meaning only the basenames get matched against the rest of the pattern. The <literal>**/</literal>
+    prefix is not a wildcard like those in the table above because it captures nothing and can't be used in
+    a target <varname>MatchPattern=</varname>. It's also not supported for the source types
+    <constant>directory</constant> and <constant>subvolume</constant>.</para>
+
+    <para>Do not confuse the <literal>@</literal> pattern matching wildcard prefix with the
+    <literal>%</literal> specifier expansion prefix. The former encapsulate a variable part of a match
+    pattern string, the latter are simple shortcuts that are expanded while the drop-in files are
+    parsed. For details about specifiers, see below.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>[Transfer] Section Options</title>
+
+    <para>This section defines general properties of this transfer.</para>
+
+    <variablelist>
+      <varlistentry>
+        <term><varname>MinVersion=</varname></term>
+
+        <listitem><para>Specifies the minimum version to require for this transfer to take place. If the
+        source or target patterns in this transfer definition match files older than this version they will
+        be considered obsolete, and never be considered for the update operation.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MaxVersion=</varname></term>
+
+        <listitem><para>Specifies the maximum version to permit for this transfer. If the source or
+        target patterns in this transfer definition match files newer than this version they will be
+        considered too new, and never be selected as candidate for the update operation, nor may they be
+        selected explicitly. They are otherwise treated like any other version, i.e. remain subject to
+        vacuuming and cleanup. This is useful to pin an installation to a specific version series. Note
+        that instances newer than this version that are already installed are not removed.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>ProtectVersion=</varname></term>
+
+        <listitem><para>Takes one or more version strings to mark as "protected". Protected versions are
+        never removed while making room for new, updated versions. This is useful to ensure that the
+        currently booted OS version (or auxiliary resources associated with it) is not replaced/overwritten
+        during updates, in order to avoid runtime file system corruptions.</para>
+
+        <para>Like many of the settings in these configuration files this setting supports specifier
+        expansion. It's particularly useful to set this setting to one of the <literal>%A</literal>,
+        <literal>%B</literal> or <literal>%w</literal> specifiers to automatically refer to the current OS
+        version of the running system. See below for details on supported specifiers.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>Verify=</varname></term>
+
+        <listitem><para>Takes a boolean, defaults to yes. Controls whether to cryptographically verify
+        downloaded resources (specifically: validate the GPG signatures for downloaded
+        <filename>SHA256SUMS</filename> manifest files, via their detached signature files
+        <filename>SHA256SUMS.gpg</filename> in combination with the system keyring
+        consisting of <filename>/usr/lib/systemd/import-pubring.pgp</filename> and the local
+        keyring in <filename>/etc/systemd/import-pubring.pgp</filename> (or, if that does not
+        exist, <filename>/etc/systemd/import-pubring.gpg</filename>).</para>
+
+        <para>For UAPI.16 manifests (see <varname>ManifestFormat=</varname>) the signature is embedded in
+        the manifest itself, as a signature object. Only PKCS#7 signatures are supported, which must have
+        been made with the private key of one of the X.509 certificates found in the <ulink
+        url="https://uapi-group.org/specifications/specs/file_hierarchy_for_the_verification_of_os_artifacts/">File
+        Hierarchy for the Verification of OS Artifacts</ulink> (VOA), i.e. in
+        <filename><replaceable>OS</replaceable>/manifest/sysupdate/x509/<replaceable>NAME</replaceable>-certificate.pem</filename>
+        below the VOA load paths <filename>/etc/voa/</filename>, <filename>/run/voa/</filename>,
+        <filename>/usr/local/share/voa/</filename> and <filename>/usr/share/voa/</filename>, where
+        <replaceable>OS</replaceable> is derived from
+        <citerefentry><refentrytitle>os-release</refentrytitle><manvolnum>5</manvolnum></citerefentry> of
+        the system (or of the root directory or image specified with <option>--root=</option> or
+        <option>--image=</option>). Only artifact verifiers are supported, i.e. certificates are not checked
+        against trust anchors, they are trusted as they are. If no certificates are found the transfer
+        fails. Such signatures may be generated with <command>systemd-manifest make --private-key=</command>,
+        and checked against the same certificates with <command>systemd-manifest verify
+        --voa-context=sysupdate</command>, see
+        <citerefentry><refentrytitle>systemd-manifest</refentrytitle><manvolnum>1</manvolnum></citerefentry>.</para>
+
+        <para>This option is essential to provide integrity guarantees for downloaded resources and thus
+        should be left enabled, outside of test environments.</para>
+
+        <para>Note that the downloaded payload files are unconditionally checked against the SHA256 hashes
+        listed in the manifest. This option only controls whether the signatures of these manifests are
+        verified.</para>
+
+        <para>This option only has an effect if the source resource type is selected as
+        <constant>url-file</constant> or <constant>url-tar</constant>, as integrity and authentication
+        checking is only available for transfers from remote sources.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>ChangeLog=</varname></term>
+
+        <listitem><para>Optionally takes a human-presentable URL to a website containing a change-log of
+        the resource being updated.</para>
+
+        <para>This may be set multiple times in a single transfer definition. If set multiple times, the
+        values are gathered into a list of URLs. Adding a value of the empty string will clear the existing
+        list of all values.</para>
+
+        <para>This setting supports specifier expansion. See below for details on supported
+        specifiers. This setting will also expand the <literal>@v</literal> wildcard pattern. See above
+        for details.</para>
+
+        <xi:include href="version-info.xml" xpointer="v257"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>AppStream=</varname></term>
+
+        <listitem><para>Optionally takes a URL to an
+        <ulink url="https://www.freedesktop.org/software/appstream/docs/chap-CatalogData.html">AppStream catalog</ulink>
+        XML file. This may be used by software centers (such as GNOME Software or KDE Discover) to present
+        rich metadata about the resources being updated. This includes display names, changelogs, icons,
+        and more. The specified catalog must include <ulink url="https://systemd.io/APPSTREAM_BUNDLE">special metadata</ulink>
+        to be correctly associated with
+        <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+        by the software centers.</para>
+
+        <para>This setting supports specifier expansion. See below for details on supported
+        specifiers.</para>
+
+        <xi:include href="version-info.xml" xpointer="v257"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>Features=</varname></term>
+
+        <listitem><para>A space-separated list of
+        <citerefentry><refentrytitle>sysupdate.feature</refentrytitle><manvolnum>5</manvolnum></citerefentry>
+        that this transfer belongs to, by name.
+        This option may be specified more than once, in which case the specified list of features is merged.
+        If the empty string is assigned to this option, the list is reset and all prior assignments will have
+        no effect.
+        For example: <literal>Features=foo bar</literal> specifies that the transfer belongs to
+        <literal>foo.feature</literal> and <literal>bar.feature</literal>.</para>
+
+        <para>If the list of features is empty, then this transfer is always used.
+        If this transfer belongs to more than one feature, then it will be used if <emphasis>any</emphasis>
+        one of the listed features is enabled.
+        A name that does not correspond to a defined feature will resolve to an implicit feature that is
+        always disabled.</para>
+
+        <xi:include href="version-info.xml" xpointer="v257"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>RequisiteFeatures=</varname></term>
+
+        <listitem><para>This is like <varname>Features=</varname>, except that <emphasis>all</emphasis>
+        features listed here must be enabled for this transfer to be enabled.
+        If both options are specified, then they both apply: the transfer will be enabled only if all
+        features specified here are enabled, and at least one feature listed in <varname>Features=</varname>
+        is enabled.</para>
+
+        <xi:include href="version-info.xml" xpointer="v257"/></listitem>
+      </varlistentry>
+    </variablelist>
+  </refsect1>
+
+  <refsect1>
+    <title>[Source] Section Options</title>
+
+    <para>This section defines properties of the transfer source.</para>
+
+    <variablelist>
+      <varlistentry>
+        <term><varname>Type=</varname></term>
+
+        <listitem><para>Specifies the resource type of the source for the transfer. Takes one of
+        <constant>url-file</constant>, <constant>url-tar</constant>, <constant>tar</constant>,
+        <constant>regular-file</constant>, <constant>directory</constant> or
+        <constant>subvolume</constant>. For details about the resource types, see above. This option is
+        mandatory.</para>
+
+        <para>Note that only certain combinations of source and target resource types are supported, see
+        above.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+    </variablelist>
+
+    <variablelist>
+      <varlistentry>
+        <term><varname>Path=</varname></term>
+
+        <listitem><para>Specifies where to find source versions of this resource.</para>
+
+        <para>If the source type is selected as <constant>url-file</constant> or
+        <constant>url-tar</constant> this must be a HTTP/HTTPS URL. Unless <varname>ManifestPath=</varname>
+        is specified, the URL is suffixed with <filename>/SHA256SUMS</filename> (and
+        <filename>/SHA256SUMS.gpg</filename> for the detached signature file) or with
+        <filename>/Uapi16Manifest</filename> (which carries its signature inline), depending on
+        <varname>ManifestFormat=</varname>, to acquire the manifest file. It is suffixed with the file names
+        listed in the manifest file in case an update is executed and a resource shall be downloaded.</para>
+
+        <para>Alternatively, for these two source types a URL of the form
+        <literal>provider:[<replaceable>socket</replaceable>]/<replaceable>resource</replaceable></literal>
+        may be specified, which refers to a resource offered by a local service implementing the
+        <constant>io.systemd.ResourceProvider</constant> Varlink interface on the
+        <constant>AF_UNIX</constant> socket <replaceable>socket</replaceable> (an absolute path). The
+        <replaceable>resource</replaceable> part is an opaque name the service understands, which may contain
+        slashes, but no <literal>.</literal> or <literal>..</literal> components. Such URLs are suffixed and
+        otherwise treated exactly like HTTP/HTTPS URLs: <filename>/SHA256SUMS</filename>,
+        <filename>/SHA256SUMS.gpg</filename> and the file names from the manifest are appended to the
+        <replaceable>resource</replaceable> part and requested from the service via that interface.
+        Verification hence works the same way as for HTTP/HTTPS sources; in particular
+        <varname>Verify=yes</varname> requires the service to offer the signature file too. This is
+        primarily useful in combination with component providers, see
+        <citerefentry><refentrytitle>sysupdate.component</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</para>
+
+        <para>For all other source resource types this must be a local path in the file system, referring to
+        a local directory to find the versions of this resource in.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MatchPattern=</varname></term>
+
+        <listitem><para>Specifies one or more file name match patterns that select the subset of files that
+        are update candidates as source for this transfer. See above for details on match patterns.</para>
+
+        <para>This option is mandatory. Any pattern listed must contain at least the <literal>@v</literal>
+        wildcard, so that a version identifier may be extracted from the filename. All other wildcards are
+        optional.</para>
+
+        <para>The pattern may contain slash characters. In this case, it will match the file or directory in
+        the corresponding subdirectory. For example <literal>MatchPattern=foo_@v/bar.efi</literal> will match
+        <literal>bar.efi</literal> in directory <literal>foo_1</literal>. For <constant>url-file</constant>
+        and <constant>url-tar</constant> sources, the corresponding <filename>SHA256SUMS</filename> manifest
+        may then list entries as subpaths such as <literal>foo_1/bar.efi</literal>; such entries are fetched
+        from the matching subpath of the source URL. Manifest entries that are absolute, non-normalized
+        (containing <literal>./</literal>, <literal>../</literal>, or <literal>//</literal> components), or
+        that contain a <literal>%</literal> character are rejected.</para>
+
+        <para>A <literal>**/</literal> prefix on a source <varname>MatchPattern=</varname> matches any number
+        of subdirectories and will as a result only match the basename against the rest of the pattern. For
+        <constant>url-file</constant> and <constant>url-tar</constant> sources, <filename>SHA256SUMS</filename>
+        entries may then list the file under any subpath and the subpath is still used to construct the actual
+        download URL. The pattern after <literal>**/</literal> must not contain further slashes.
+        The prefix is not accepted on target patterns or for the source <varname>Type=directory</varname> and
+        <varname>Type=subvolume</varname>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>ManifestFormat=</varname></term>
+
+        <listitem><para>Selects the format of the manifest file that lists the available versions of a
+        <constant>url-file</constant> or <constant>url-tar</constant> source. Takes
+        <constant>sha256sums</constant>, which selects a <filename>SHA256SUMS</filename> file as generated by
+        <citerefentry project='man-pages'><refentrytitle>sha256sum</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+        accompanied by a detached <filename>SHA256SUMS.gpg</filename> signature, see above. Or
+        <constant>uapi16</constant>, which selects a <filename>Uapi16Manifest</filename> file following the
+        <ulink url="https://uapi-group.org/specifications/specs/file_manifest/">UAPI.16 File
+        Manifest</ulink> specification, i.e. a JSON-SEQ stream with one object per file, carrying the file
+        name, size and SHA256 digest of each file, as generated by
+        <citerefentry><refentrytitle>systemd-manifest</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+        or <command>systemd-dissect --uapi16</command>. Only regular files listed in the manifest are
+        considered, and entries whose GPT partition type does not match the target's
+        <varname>MatchPartitionType=</varname> are ignored. The signatures embedded in UAPI.16 manifests are
+        verified against the certificates found in the VOA hierarchy, see
+        <varname>Verify=</varname> above. Defaults to <constant>sha256sums</constant>. This option has no
+        effect for other source resource types.</para>
+
+        <para>If a file object of a UAPI.16 manifest carries a <literal>contents</literal> array, the file
+        is acquired from the sources listed there, instead of by its name relative to
+        <varname>Path=</varname>. Each entry is an alternative location of the same data, tried in the listed
+        order until one works: entries with a <literal>file</literal> field are downloaded from that
+        (relative) file name resolved against <varname>Path=</varname>, entries with a
+        <literal>url</literal> field from that URL, and entries with a <literal>literal</literal> field carry
+        the data inline. Entries with none of these three fields refer to a file of the object's name,
+        resolved against <varname>Path=</varname>. Relative file names are resolved against
+        <varname>Path=</varname> even if <varname>ManifestPath=</varname> is set, as the latter only
+        redirects the acquisition of the manifest itself. The <literal>encoding</literal> field
+        may be one of <literal>gzip</literal>, <literal>xz</literal>, <literal>zstd</literal>,
+        <literal>bzip2</literal> or <literal>lz4</literal>, in which case the data is decompressed on
+        acquisition. The declared encoding is binding: the data is
+        strictly decoded with that algorithm (or taken as is, if none is declared), no detection of the
+        compression format from the data takes place. A source may carry more than the file, in which case
+        the range of the decoded data starting at <literal>offset</literal> and extending over the file's
+        <literal>size</literal> is used. Downloaded sources are verified against their
+        <literal>encodedSha256</literal> digest if they carry one, except for sources that are not encoded
+        but carry more than the file: of those only the range that makes up the file is downloaded (via an
+        HTTP range request), and their <literal>encodedSha256</literal> digest is not checked. If the source
+        is encoded, carries more than the file, or has no digest of its own, the decoded file is checked
+        against the file's <literal>sha256</literal> digest. Downloaded sources of <literal>url-tar</literal>
+        resources, as well as inline data that is encoded, must consist of the file and nothing else, other
+        such sources are ignored.</para>
+
+        <para>Entries with a <literal>url</literal> field may carry an <literal>httpHeaders</literal> object,
+        listing additional HTTP header fields (e.g. <literal>Authorization</literal>) to send when downloading
+        the URL. These fields are only sent to the origin (i.e. the combination of scheme, host and port) of
+        the URL: if the server redirects to a different origin, the fields are left out of the request to the
+        new location. Entries that list header fields relating to connection management, transfer and
+        content encoding, ranges or caching (such as <literal>Host</literal>, <literal>Range</literal> or
+        <literal>Accept-Encoding</literal>), which are managed by the download logic itself, are
+        ignored. Note that the header fields are part of the manifest, and hence protected by its signature,
+        but not kept confidential: credentials should only be placed in manifests that are not publicly
+        accessible.</para>
+
+        <para>The extended attributes in the <literal>user</literal> namespace listed in the
+        <literal>extendedAttributes</literal> field of a file object of a UAPI.16 manifest are applied to the
+        file or directory created when installing it. This is done on a best-effort basis: if the file system
+        does not support extended attributes, or they cannot be set for other reasons, the instance is
+        installed without them.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>ManifestPath=</varname></term>
+
+        <listitem><para>Specifies the URL of the manifest file for <constant>url-file</constant> and
+        <constant>url-tar</constant> sources explicitly. If not specified, the manifest is acquired from the
+        URL specified in <varname>Path=</varname> suffixed with the manifest file name, see above. If
+        specified, the manifest is acquired from this URL instead. The manifest file may have any name, its
+        detached signature file (if signature verification is enabled, see <varname>Verify=</varname>) is
+        acquired from the same URL suffixed with <filename>.gpg</filename>, or if that does not exist,
+        suffixed with <filename>.asc</filename>. For example, if
+        <literal>ManifestPath=https://example.com/foobar/manifests/foobar.sha256sums</literal> is set, the
+        signature is acquired from <literal>https://example.com/foobar/manifests/foobar.sha256sums.gpg</literal>.
+        This is useful if the manifest is not served from the same directory as the payload files, which are
+        still acquired relative to <varname>Path=</varname>, following the file names listed in the
+        manifest. Must be a HTTP, HTTPS or <literal>file://</literal> URL. Specifiers are expanded, see
+        below. This option is only supported for <constant>url-file</constant> and
+        <constant>url-tar</constant> sources.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MatchXAttr=</varname></term>
+
+        <listitem><para>Takes a boolean argument, defaults to on. If enabled, source instances may be
+        restricted to specific systems via extended attributes in the <literal>user</literal> namespace. Each
+        of the following extended attributes is checked against a property of the system that is being
+        updated (i.e. the system specified with <option>--root=</option>/<option>--image=</option>, if
+        used):</para>
+
+        <table>
+          <title>Extended attributes checked</title>
+          <tgroup cols='2'>
+            <colspec colname='xattr' />
+            <colspec colname='property' />
+            <thead>
+              <row>
+                <entry>Extended attribute</entry>
+                <entry>Matched against</entry>
+              </row>
+            </thead>
+            <tbody>
+              <row>
+                <entry><literal>user.uapi.match_hostname</literal></entry>
+                <entry>The hostname, as configured in <filename>/etc/hostname</filename> if operating on a
+                root directory or image, the current hostname otherwise.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_machine_id</literal></entry>
+                <entry>The machine ID, see
+                <citerefentry><refentrytitle>machine-id</refentrytitle><manvolnum>5</manvolnum></citerefentry>,
+                formatted as 32 lowercase hexadecimal characters.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_machine_tags</literal></entry>
+                <entry>The machine tags, see <varname>TAGS=</varname> in
+                <citerefentry><refentrytitle>machine-info</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_image_id</literal></entry>
+                <entry><varname>IMAGE_ID=</varname> from
+                <citerefentry><refentrytitle>os-release</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_image_version</literal></entry>
+                <entry><varname>IMAGE_VERSION=</varname> from
+                <citerefentry><refentrytitle>os-release</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_os_id</literal></entry>
+                <entry><varname>ID=</varname> from
+                <citerefentry><refentrytitle>os-release</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</entry>
+              </row>
+              <row>
+                <entry><literal>user.uapi.match_os_version</literal></entry>
+                <entry><varname>VERSION_ID=</varname> from
+                <citerefentry><refentrytitle>os-release</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</entry>
+              </row>
+            </tbody>
+          </tgroup>
+        </table>
+
+        <para>Each extended attribute contains a list of entries, separated by NUL bytes. A value without
+        any NUL byte is a list with a single entry. For all extended attributes but the two version ones,
+        each entry is a shell-style glob pattern (see
+        <citerefentry project='man-pages'><refentrytitle>fnmatch</refentrytitle><manvolnum>3</manvolnum></citerefentry>),
+        and the instance matches if <emphasis>any</emphasis> of the entries matches the system property.
+        For <literal>user.uapi.match_machine_tags</literal> the instance matches if any entry matches any of
+        the machine's tags. For <literal>user.uapi.match_image_version</literal> and
+        <literal>user.uapi.match_os_version</literal> each entry is a version comparison expression, i.e.
+        a version prefixed with one of <literal>&lt;</literal>, <literal>&lt;=</literal>,
+        <literal>=</literal>, <literal>!=</literal>, <literal>&gt;=</literal>, <literal>&gt;</literal>
+        (or a glob pattern, optionally prefixed with <literal>$=</literal> or <literal>!$=</literal>), the
+        same syntax <varname>ConditionVersion=</varname> in
+        <citerefentry><refentrytitle>systemd.unit</refentrytitle><manvolnum>5</manvolnum></citerefentry>
+        accepts, and the instance matches if <emphasis>all</emphasis> of the expressions hold.</para>
+
+        <para>An instance that does not carry the extended attribute is not restricted by it. If the system
+        property is not set (for example, if <filename>/etc/os-release</filename> carries no
+        <varname>IMAGE_ID=</varname>), an instance that carries the extended attribute does not match. An
+        instance whose extended attribute cannot be parsed does not match either. If multiple of these
+        extended attributes are set, instances must match all of them. Instances that do not
+        match are ignored, as if they did not exist. The system properties are only read once an instance
+        actually carries one of these extended attributes.</para>
+
+        <para>The extended attributes are taken from the <literal>extendedAttributes</literal> field of the
+        file objects in UAPI.16 manifests (see <varname>ManifestFormat=</varname>), as well as from the files
+        and directories in the file system, for local sources. Note that
+        <citerefentry><refentrytitle>systemd-manifest</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+        and <command>systemd-dissect --uapi16</command> do not
+        include extended attributes in generated manifests by default, hence use
+        <command>systemd-manifest make --field=+user-xattr</command> to generate manifests that carry
+        them. The partition table manifest generated with <command>systemd-repart --manifest-gpt=</command>
+        (which is the one suitable for consumption by <command>systemd-sysupdate</command>) always carries
+        the extended attributes set with <option>--match-xattr-image-id=</option> and related options of
+        <citerefentry><refentrytitle>systemd-repart</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+        regardless of <option>--manifest-fields=</option>. When an instance is installed from a source
+        with a UAPI.16 manifest, the <literal>user</literal> extended attributes listed in the manifest are
+        applied to the file or directory created (see <varname>ManifestFormat=</varname> above), hence the
+        restrictions are retained. Installed instances are checked only if <varname>MatchXAttr=</varname> is
+        enabled in the [Target] section too, see below.</para>
+
+        <para>This setting is intended to make specific versions unavailable to certain systems
+        altogether, for example to offer a build only to certain machines, or only to systems of a certain
+        image type. Instances that do not match are simply not candidates for the system: the newest version
+        with matching instances is picked instead. It is not intended as a mechanism to make systems pass
+        through specific intermediary versions while updating, nor to offer different builds of the same
+        version to different systems.</para>
+
+        <para>Note that a version is only offered as update if all transfers have a matching instance of
+        it. If no instance of a version matches for one transfer, the whole version is considered incomplete
+        and is not offered at all. Hence, the extended attributes should typically be applied to the
+        instances of all transfers of a version alike. This also means that this setting cannot be used to
+        make a transfer optional. To make parts of an update optional, use <varname>Features=</varname>
+        instead, see above.</para>
+
+        <para>Example: the extended attribute of an instance suitable for any system running Fedora 41 or
+        newer (but older than 50) may be set with:</para>
+
+        <programlisting># setfattr -n user.uapi.match_os_version -v '0x3e3d3431003c353000' foo_7.raw</programlisting>
+
+        <para>(This sets the NUL separated list <literal>&gt;=41</literal>, <literal>&lt;50</literal>.)
+        Combined with <literal>user.uapi.match_os_id</literal> set to <literal>fedora</literal>, only Fedora
+        systems of a suitable version will consider the instance (as long as
+        <varname>MatchXAttr=</varname> is not turned off in the [Source] section of the transfer
+        file).</para>
+
+        <para>Example: in order to offer version 8 to machines tagged <literal>canary</literal> before
+        everybody else, set the extended attribute on its instance with:</para>
+
+        <programlisting># setfattr -n user.uapi.match_machine_tags -v canary foo_8.raw</programlisting>
+
+        <para>Machines that carry the <literal>canary</literal> tag (see <varname>TAGS=</varname> in
+        <citerefentry><refentrytitle>machine-info</refentrytitle><manvolnum>5</manvolnum></citerefentry>)
+        will update to version 8, while all others will skip it and stay at (or update to) version 7. Once
+        version 8 shall be offered to everybody, the extended attribute is simply removed again.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+    </variablelist>
+  </refsect1>
+
+  <refsect1>
+    <title>[Target] Section Options</title>
+
+    <para>This section defines properties of the transfer target.</para>
+
+    <variablelist>
+      <varlistentry>
+        <term><varname>Type=</varname></term>
+
+        <listitem><para>Specifies the resource type of the target for the transfer. Takes one of
+        <constant>partition</constant>, <constant>regular-file</constant>, <constant>directory</constant> or
+        <constant>subvolume</constant>. For details about the resource types, see above. This option is
+        mandatory.</para>
+
+        <para>Note that only certain combinations of source and target resource types are supported, see
+        above.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>Path=</varname></term>
+
+        <listitem><para>Specifies a file system path where to look for already installed versions or place
+        newly downloaded versions of this configured resource. If <varname>Type=</varname> is set to
+        <constant>partition</constant>, expects a path to a (whole) block device node, or the special string
+        <literal>auto</literal> in which case the block device which contains the root file system of the
+        currently booted system is automatically determined and used. If <varname>Type=</varname> is set to
+        <constant>regular-file</constant>, <constant>directory</constant> or <constant>subvolume</constant>,
+        must refer to a path in the local file system referencing the directory to find or place the version
+        files or directories under.</para>
+
+        <para>With <option>--root=</option>, a partition target may refer to a regular disk image file
+        inside the root, but not to a block device or the disk backing a directory. With
+        <option>--image=</option>, <literal>auto</literal> refers to the specified disk image.</para>
+
+        <para>Note that this mechanism cannot be used to create or remove partitions, in case
+        <varname>Type=</varname> is set to <constant>partition</constant>. Partitions must exist already, and
+        a special partition label <literal>_empty</literal> is used to indicate empty partitions. To
+        automatically generate suitable partitions on first boot, use a tool such as
+        <citerefentry><refentrytitle>systemd-repart</refentrytitle><manvolnum>8</manvolnum></citerefentry>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>PathRelativeTo=</varname></term>
+
+        <listitem><para>Specifies what anchor point <varname>Path=</varname> should be relative to. Takes one
+        of <constant>root</constant>, <constant>esp</constant>, <constant>xbootldr</constant>,
+        <constant>boot</constant> or <constant>explicit</constant>. If unspecified, defaults to
+        <constant>root</constant>.</para>
+
+        <para>If set to <constant>root</constant>, <constant>esp</constant>, <constant>xbootldr</constant>,
+        the specified <varname>Path=</varname> will be resolved relative to the mount point of the
+        corresponding partition, as defined by the
+        <ulink url="https://uapi-group.org/specifications/specs/boot_loader_specification">UAPI.1 Boot Loader
+        Specification</ulink>.</para>
+
+        <para>If set to <constant>boot</constant>, the specified <varname>Path=</varname> will be resolved
+        relative to the mount point of the $BOOT partition (i.e. the ESP or XBOOTLDR), as defined by the
+        <ulink url="https://uapi-group.org/specifications/specs/boot_loader_specification">UAPI.1 Boot Loader
+        Specification</ulink>.</para>
+
+        <para>If set to <constant>explicit</constant>, the specified <varname>Path=</varname> will be
+        resolved relative to the directory specified with <option>--transfer-source=</option> when invoking
+        <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
+        </para>
+
+        <para>The values <constant>esp</constant>, <constant>xbootldr</constant>, and
+        <constant>boot</constant> are only supported when <varname>Type=</varname> is set to
+        <constant>regular-file</constant> or <constant>directory</constant>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v254"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MatchPattern=</varname></term>
+
+        <listitem><para>Specifies one or more file name or partition label match patterns that select the
+        subset of files or partitions that are update candidates as targets for this transfer. See above for
+        details on match patterns.</para>
+
+        <para>This option is mandatory. Any pattern listed must contain at least the <literal>@v</literal>
+        wildcard, so that a version identifier may be extracted from the filename. All other wildcards are
+        optional.</para>
+
+        <para>This pattern is both used for matching existing installed versions and for determining the name
+        of new versions to install. If multiple patterns are specified, the first specified is used for
+        naming newly installed versions.</para>
+
+        <para>If the target type is <constant>regular-file</constant> or <constant>directory</constant>, the
+        pattern may contain slash characters. In this case, it will match the file or directory in
+        corresponding subdirectory. For example <literal>MatchPattern=foo_@v/bar.efi</literal> will match
+        <literal>bar.efi</literal> in directory <literal>foo_1</literal>. Directories in the path will be
+        created when file is installed. Empty directories will be removed when file is removed.</para>
+
+        <para>File and directory targets are a good fit for <literal>.v/</literal> directories, which allow
+        consumers to automatically pick the newest installed version, see
+        <citerefentry><refentrytitle>systemd.v</refentrytitle><manvolnum>7</manvolnum></citerefentry>. These
+        expect a much stricter naming scheme than what <varname>MatchPattern=</varname> permits: the
+        entries of a directory <filename><replaceable>NAME</replaceable><replaceable>.SUFFIX</replaceable>.v/</filename>
+        should be named
+        <filename><replaceable>NAME</replaceable>_<replaceable>VERSION</replaceable><replaceable>.SUFFIX</replaceable></filename>,
+        optionally with the boot assessment counters appended to the version. Hence, the recommended pattern
+        for such a target is <literal><replaceable>NAME</replaceable>_@v<replaceable>.SUFFIX</replaceable></literal>
+        (or <literal><replaceable>NAME</replaceable>_@v+@l-@d<replaceable>.SUFFIX</replaceable></literal> if
+        boot assessment counters shall be used). For example, for <literal>Path=/var/lib/machines/foobar.raw.v</literal>,
+        use <literal>MatchPattern=foobar_@v.raw</literal>, and for a <constant>directory</constant> target
+        with <literal>Path=/var/lib/machines/foobar.v</literal>, use
+        <literal>MatchPattern=foobar_@v</literal>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MatchPartitionType=</varname></term>
+
+        <listitem><para>When the target <varname>Type=</varname> is chosen as <constant>partition</constant>,
+        specifies the GPT partition type to look for. Only partitions of this type are considered, all other
+        partitions are ignored. If not specified, the GPT partition type <constant>linux-generic</constant>
+        is used. Accepts either a literal type UUID or a symbolic type identifier. For a list of supported
+        type identifiers, see the <varname>Type=</varname> setting in
+        <citerefentry><refentrytitle>repart.d</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>MatchXAttr=</varname></term>
+
+        <listitem><para>Takes a boolean argument, defaults to off (unlike the setting of the same name in
+        the [Source] section, which defaults to on). Works like that (see above), but applies to installed
+        instances, whose extended attributes are read from the installed files and directories. Installed instances that do not match
+        are ignored, as if they did not exist: they are neither considered when determining the currently
+        installed version, nor removed to make room for new instances (see
+        <varname>InstancesMax=</varname>). Not supported for <constant>partition</constant> targets, as
+        partitions do not carry extended attributes.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>PartitionUUID=</varname></term>
+        <term><varname>PartitionFlags=</varname></term>
+        <term><varname>PartitionNoAuto=</varname></term>
+        <term><varname>PartitionGrowFileSystem=</varname></term>
+
+        <listitem><para>When the target <varname>Type=</varname> is picked as <constant>partition</constant>,
+        selects the GPT partition UUID and partition flags to use for the updated partition. Expects a valid
+        UUID string, a hexadecimal integer, or booleans, respectively. If not set, but the source match
+        pattern includes wildcards for these fields (i.e. <literal>@u</literal>, <literal>@f</literal>,
+        <literal>@a</literal>, or <literal>@g</literal>), the values from the patterns are used. If neither
+        configured with wildcards or these explicit settings, the values are left untouched. If both the
+        overall <varname>PartitionFlags=</varname> flags setting and the individual flag settings
+        <varname>PartitionNoAuto=</varname> and <varname>PartitionGrowFileSystem=</varname> are used (or the
+        wildcards for them), then the latter override the former, i.e. the individual flag bit overrides the
+        overall flags value. See <ulink url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2 Discoverable
+        Partitions Specification</ulink> for details about these flags.</para>
+
+        <para>Note that these settings are not used for matching, they only have effect on newly written
+        partitions in case a transfer takes place.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>PartitionZeroFill=</varname></term>
+
+        <listitem><para>Takes a boolean. When the target <varname>Type=</varname> is picked as
+        <constant>partition</constant>, controls whether the remainder of the partition is overwritten with
+        zeroes after the payload has been written into it. If disabled, only as much of the partition is
+        written as the payload is large, and whatever data was previously stored in the rest of the partition
+        remains in place. If enabled, everything from the end of the payload up to the end of the partition
+        is zeroed out, so that no remnants of an earlier, larger payload survive. On block devices this is
+        offloaded to the kernel and hence the storage device where possible.</para>
+
+        <para>If not specified, defaults to on for Verity signature partitions (i.e. if
+        <varname>MatchPartitionType=</varname> selects one of the <literal>*-verity-sig</literal> types) and
+        off for all other partition types. Verity signature partitions carry a JSON object that must be
+        followed by zero bytes only, up to the end of the partition, while the artifacts installed into them
+        (for example as generated via the <option>--split=</option> mode of
+        <citerefentry><refentrytitle>systemd-repart</refentrytitle><manvolnum>8</manvolnum></citerefentry>)
+        generally do not carry this padding.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>ReadOnly=</varname></term>
+
+        <listitem><para>Controls whether to mark the resulting file, subvolume or partition read-only. If the
+        target type is <constant>partition</constant> this controls the ReadOnly partition flag, as per
+        <ulink url="https://uapi-group.org/specifications/specs/discoverable_partitions_specification">UAPI.2 Discoverable Partitions
+        Specification</ulink>, similar to the <varname>PartitionNoAuto=</varname> and
+        <varname>PartitionGrowFileSystem=</varname> flags described above. If the target type is
+        <constant>regular-file</constant>, the writable bit is removed from the access mode. If the
+        target type is <constant>subvolume</constant>, the subvolume will be marked read-only as a
+        whole. Finally, if the target <varname>Type=</varname> is selected as <constant>directory</constant>,
+        the "immutable" file attribute is set, see <citerefentry
+        project='man-pages'><refentrytitle>chattr</refentrytitle><manvolnum>1</manvolnum></citerefentry> for
+        details.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>Mode=</varname></term>
+
+        <listitem><para>The UNIX file access mode to use for newly created files in case the target resource
+        type is picked as <constant>regular-file</constant>. Expects an octal integer, in typical UNIX
+        fashion. If not set, but the source match pattern includes a wildcard for this field
+        (i.e. <literal>@t</literal>), the value from the pattern is used.</para>
+
+        <para>Note that this setting is not used for matching, it only has an effect on newly written
+        files when a transfer takes place.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>TriesDone=</varname></term>
+        <term><varname>TriesLeft=</varname></term>
+
+        <listitem><para>These options take positive, decimal integers, and control the number of attempts
+        done and left for this file. These settings are useful for managing kernel images, following the
+        scheme defined in <ulink url="https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT">Automatic Boot
+        Assessment</ulink>, and only have an effect if the target pattern includes the <literal>@d</literal>
+        or <literal>@l</literal> wildcards.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>InstancesMax=</varname></term>
+
+        <listitem><para>Takes a decimal integer equal to or greater than 2. This configures how many concurrent
+        versions of the resource to keep. Whenever a new update is initiated it is made sure that no more
+        than the number of versions specified here minus one exist in the target. Any excess versions are
+        deleted (in case the target <varname>Type=</varname> of <constant>regular-file</constant>,
+        <constant>directory</constant>, <constant>subvolume</constant> is used) or emptied (in case the
+        target <varname>Type=</varname> of <constant>partition</constant> is used; emptying in this case
+        simply means to set the partition label to the special string <literal>_empty</literal>; note that no
+        partitions are actually removed). After an update is completed the number of concurrent versions of
+        the target resources is equal to or below the number specified here.</para>
+
+        <para>Note that this setting may be set differently for each transfer. However, it generally is
+        advisable to keep this setting the same for all transfers, since otherwise incomplete combinations of
+        files or partitions will be left installed.</para>
+
+        <para>If the target <varname>Type=</varname> is selected as <constant>partition</constant>, the number
+        of concurrent versions to keep is additionally restricted by the number of partition slots of the
+        right type in the partition table. I.e. if there are only 2 partition slots for the selected
+        partition type, setting this value larger than 2 is without effect, since no more than 2 concurrent
+        versions could be stored in the image anyway.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>RemoveTemporary=</varname></term>
+
+        <listitem><para>Takes a boolean argument. If this option is enabled (which is the default) before
+        initiating an update, all left-over, incomplete updates from a previous attempt are removed from the
+        target directory. This only has an effect if the target resource <varname>Type=</varname> is selected
+        as <constant>regular-file</constant>, <constant>directory</constant> or
+        <constant>subvolume</constant>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+      <varlistentry>
+        <term><varname>CurrentSymlink=</varname></term>
+
+        <listitem><para>Takes a symlink name as argument. If this option is used, as the last step of the
+        update a symlink under the specified name is created/updated pointing to the completed update. This
+        is useful in to provide a stable name always pointing to the newest version of the resource. This is
+        only supported if the target resource <varname>Type=</varname> is selected as
+        <constant>regular-file</constant>, <constant>directory</constant> or
+        <constant>subvolume</constant>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v251"/></listitem>
+      </varlistentry>
+
+    </variablelist>
+  </refsect1>
+
+  <refsect1>
+    <title>Specifiers</title>
+
+    <para>Specifiers may be used in the <varname>MinVersion=</varname>, <varname>MaxVersion=</varname>, <varname>ProtectVersion=</varname>,
+    <varname>Path=</varname>, <varname>ManifestPath=</varname>, <varname>MatchPattern=</varname> and <varname>CurrentSymlink=</varname>
+    settings. The following expansions are understood:</para>
+      <table class='specifiers'>
+        <title>Specifiers available</title>
+        <tgroup cols='3' align='left' colsep='1' rowsep='1'>
+          <colspec colname="spec" />
+          <colspec colname="mean" />
+          <colspec colname="detail" />
+          <thead>
+            <row>
+              <entry>Specifier</entry>
+              <entry>Meaning</entry>
+              <entry>Details</entry>
+            </row>
+          </thead>
+          <tbody>
+            <xi:include href="standard-specifiers.xml" xpointer="a"/>
+            <xi:include href="standard-specifiers.xml" xpointer="A"/>
+            <xi:include href="standard-specifiers.xml" xpointer="b"/>
+            <xi:include href="standard-specifiers.xml" xpointer="B"/>
+            <xi:include href="standard-specifiers.xml" xpointer="H"/>
+            <xi:include href="standard-specifiers.xml" xpointer="l"/>
+            <xi:include href="standard-specifiers.xml" xpointer="m"/>
+            <xi:include href="standard-specifiers.xml" xpointer="M"/>
+            <xi:include href="standard-specifiers.xml" xpointer="o"/>
+            <xi:include href="standard-specifiers.xml" xpointer="v"/>
+            <xi:include href="standard-specifiers.xml" xpointer="w"/>
+            <xi:include href="standard-specifiers.xml" xpointer="W"/>
+            <xi:include href="standard-specifiers.xml" xpointer="T"/>
+            <xi:include href="standard-specifiers.xml" xpointer="V"/>
+            <xi:include href="standard-specifiers.xml" xpointer="percent"/>
+          </tbody>
+        </tgroup>
+      </table>
+
+    <para>Do not confuse the <literal>%</literal> specifier expansion prefix with the <literal>@</literal>
+    pattern matching wildcard prefix. The former are simple shortcuts that are expanded while the drop-in
+    files are parsed, the latter encapsulate a variable part of a match pattern string. For details about
+    pattern matching wildcards, see above.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Examples</title>
+
+    <example>
+      <title>Updates for a Verity Enabled Secure OS</title>
+
+      <para>With the following three files we define a root file system partition, a matching Verity
+      partition, and a unified kernel image to update as one. This example is an extension of the example
+      discussed earlier in this man page.</para>
+
+      <para><programlisting># /usr/lib/sysupdate.d/50-verity.transfer
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=url-file
+Path=https://download.example.com/
+MatchPattern=foobarOS_@v_@u.verity.xz
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=foobarOS_@v_verity
+MatchPartitionType=root-verity
+PartitionFlags=0
+ReadOnly=1</programlisting></para>
+
+      <para>The above defines the update mechanism for the Verity partition of the root file system. Verity
+      partition images are downloaded from
+      <literal>https://download.example.com/foobarOS_@v_@u.verity.xz</literal> and written to a suitable
+      local partition, which is marked read-only. Under the assumption this update is run from the image
+      itself the current image version (i.e. the <literal>%A</literal> specifier) is marked as protected, to
+      ensure it is not corrupted while booted. Note that the partition UUID for the target partition is
+      encoded in the source file name. Fixating the partition UUID can be useful to ensure that
+      <literal>roothash=</literal> on the kernel command line is sufficient to pinpoint both the Verity and
+      root file system partition, and also encode the Verity root level hash (under the assumption the UUID
+      in the file names match their top-level hash, the way
+      <citerefentry><refentrytitle>systemd-gpt-auto-generator</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+      suggests).</para>
+
+      <para><programlisting># /usr/lib/sysupdate.d/60-root.transfer
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=url-file
+Path=https://download.example.com/
+MatchPattern=foobarOS_@v_@u.root.xz
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=foobarOS_@v
+MatchPartitionType=root
+PartitionFlags=0
+ReadOnly=1</programlisting></para>
+
+      <para>The above defines a matching transfer definition for the root file system.</para>
+
+      <para><programlisting># /usr/lib/sysupdate.d/70-kernel.transfer
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=url-file
+Path=https://download.example.com/
+MatchPattern=foobarOS_@v.efi
+
+[Target]
+Type=regular-file
+Path=/EFI/Linux
+PathRelativeTo=boot
+MatchPattern=foobarOS_@v+@l-@d.efi \
+             foobarOS_@v+@l.efi \
+             foobarOS_@v.efi
+Mode=0644
+TriesLeft=3
+TriesDone=0
+InstancesMax=2</programlisting></para>
+
+        <para>The above installs a unified kernel image into the $BOOT partition, as per
+        <ulink url="https://uapi-group.org/specifications/specs/boot_loader_specification">UAPI.1 Boot Loader
+        Specification</ulink> Type #2. This defines three possible patterns for the names of the kernel
+        images, as per <ulink url="https://systemd.io/AUTOMATIC_BOOT_ASSESSMENT">Automatic Boot Assessment</ulink>,
+        and ensures when installing new kernels, they are set up with 3 tries left. No more than two parallel
+        kernels are kept.</para>
+
+        <para>With this setup the web server would serve the following files, for a hypothetical version 7 of
+        the OS:</para>
+
+        <itemizedlist>
+          <listitem><para><filename>SHA256SUMS</filename> – The manifest file, containing available files and their SHA256 hashes</para></listitem>
+          <listitem><para><filename>SHA256SUMS.gpg</filename> – The detached cryptographic signature for the manifest file</para></listitem>
+          <listitem><para><filename>foobarOS_7_8b8186b1-2b4e-4eb6-ad39-8d4d18d2a8fb.verity.xz</filename> – The Verity image for version 7</para></listitem>
+          <listitem><para><filename>foobarOS_7_f4d1234f-3ebf-47c4-b31d-4052982f9a2f.root.xz</filename> – The root file system image for version 7</para></listitem>
+          <listitem><para><filename>foobarOS_7.efi</filename> – The unified kernel image for version 7</para></listitem>
+        </itemizedlist>
+
+        <para>For each new OS release a new set of the latter three files would be added, each time with an
+        updated version. The <filename>SHA256SUMS</filename> manifest should then be updated accordingly,
+        listing all files for all versions that shall be offered for download.</para>
+    </example>
+
+    <example>
+      <title>Updates for Plain Directory Container Image</title>
+
+      <para><programlisting>
+[Source]
+Type=url-tar
+Path=https://download.example.com/
+MatchPattern=myContainer_@v.tar.gz
+
+[Target]
+Type=subvolume
+Path=/var/lib/machines
+MatchPattern=myContainer_@v
+CurrentSymlink=myContainer</programlisting></para>
+
+      <para>On updates this downloads <literal>https://download.example.com/myContainer_@v.tar.gz</literal>
+      and decompresses/unpacks it to <filename>/var/lib/machines/myContainer_@v</filename>. After each update
+      a symlink <filename>/var/lib/machines/myContainer</filename> is created/updated always pointing to the
+      most recent update.</para>
+    </example>
+  </refsect1>
+
+  <refsect1>
+    <title>See Also</title>
+    <para><simplelist type="inline">
+      <member><citerefentry><refentrytitle>systemd</refentrytitle><manvolnum>1</manvolnum></citerefentry></member>
+      <member><citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry></member>
+      <member><citerefentry><refentrytitle>sysupdate.feature</refentrytitle><manvolnum>5</manvolnum></citerefentry></member>
+      <member><citerefentry><refentrytitle>sysupdate.component</refentrytitle><manvolnum>5</manvolnum></citerefentry></member>
+      <member><citerefentry><refentrytitle>systemd-repart</refentrytitle><manvolnum>8</manvolnum></citerefentry></member>
+    </simplelist></para>
+  </refsect1>
+
+</refentry>

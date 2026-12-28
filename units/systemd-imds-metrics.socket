@@ -16,7 +16,9 @@ Before=sockets.target
 [Socket]
 ListenStream=/run/systemd/report/io.systemd.InstanceMetadata
 FileDescriptorName=varlink
+Symlinks=/run/varlink/registry/io.systemd.Metrics/io.systemd.InstanceMetadata
 SocketMode=0666
+AcceptFileDescriptors=no
 Accept=yes
 MaxConnectionsPerSource=16
 RemoveOnStop=yes

@@ -56,6 +56,7 @@
 #include "terminal-util.h"
 #include "time-util.h"
 #include "user-util.h"
+#include "utf8.h"
 #include "varlink-idl-util.h"
 #include "varlink-util.h"
 #include "verbs.h"
@@ -499,7 +500,7 @@ static int verb_introspect(int argc, char *argv[], uintptr_t _data, void *userda
         if (!list_methods && strv_length(interfaces) > 1)
                 arg_json_format_flags |= SD_JSON_FORMAT_SEQ;
 
-        _cleanup_strv_free_ char **methods = NULL, **experimental_methods = NULL;
+        _cleanup_strv_free_ char **methods = NULL, **experimental_methods = NULL, **obsolete_methods = NULL;
 
         STRV_FOREACH(i, interfaces) {
                 _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *vi = NULL;
@@ -555,6 +556,13 @@ static int verb_introspect(int argc, char *argv[], uintptr_t _data, void *userda
                                         if (r < 0)
                                                 return log_oom();
                                 }
+
+                                if (FLAGS_SET(vi->interface_flags, SD_VARLINK_OBSOLETE) ||
+                                    FLAGS_SET(symbol->symbol_flags, SD_VARLINK_OBSOLETE)) {
+                                        r = strv_extendf(&obsolete_methods, "%s.%s", vi->name, symbol->name);
+                                        if (r < 0)
+                                                return log_oom();
+                                }
                         }
 
                         continue;
@@ -593,11 +601,19 @@ static int verb_introspect(int argc, char *argv[], uintptr_t _data, void *userda
                 strv_sort_uniq(methods);
 
                 if (!sd_json_format_enabled(arg_json_format_flags)) {
-                        STRV_FOREACH(m, methods)
-                                if (mark && strv_contains(experimental_methods, *m))
+                        STRV_FOREACH(m, methods) {
+                                bool experimental = mark && strv_contains(experimental_methods, *m),
+                                        obsolete = mark && strv_contains(obsolete_methods, *m);
+
+                                if (experimental && obsolete)
+                                        printf("%s%s (experimental, obsolete)%s\n", ansi_highlight_red(), *m, ansi_normal());
+                                else if (experimental)
                                         printf("%s%s (experimental)%s\n", ansi_bright_yellow(), *m, ansi_normal());
+                                else if (obsolete)
+                                        printf("%s%s (obsolete)%s\n", ansi_highlight_red(), *m, ansi_normal());
                                 else
                                         puts(*m);
+                        }
                 } else {
                         _cleanup_(sd_json_variant_unrefp) sd_json_variant *j = NULL;
 
@@ -740,7 +756,7 @@ static int exec_with_listen_fds(char **exec_cmdline, int *fds, size_t n_fds) {
         return log_error_errno(r, "Failed to execute '%s': %m", j);
 }
 
-static int notice_if_method_experimental(sd_varlink **vl, const char *url, const char *method) {
+static int notice_if_method_marked(sd_varlink **vl, const char *url, const char *method) {
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, 0, SD_JSON_MANDATORY },
                 {}
@@ -813,6 +829,10 @@ static int notice_if_method_experimental(sd_varlink **vl, const char *url, const
             FLAGS_SET(symbol->symbol_flags, SD_VARLINK_EXPERIMENTAL))
                 log_notice("Method %s() is experimental, it may change incompatibly or be removed in future versions.", method);
 
+        if (FLAGS_SET(vi->interface_flags, SD_VARLINK_OBSOLETE) ||
+            FLAGS_SET(symbol->symbol_flags, SD_VARLINK_OBSOLETE))
+                log_notice("Method %s() is obsolete, it is only kept for compatibility and should not be used in new code.", method);
+
         return 0;
 }
 
@@ -828,7 +848,7 @@ static int varlink_call_and_upgrade(const char *url, const char *method, sd_json
         if (r < 0)
                 return r;
 
-        r = notice_if_method_experimental(&vl, url, method);
+        r = notice_if_method_marked(&vl, url, method);
         if (r < 0)
                 return r;
 
@@ -1006,9 +1026,18 @@ static int verb_call(int argc, char *argv[], uintptr_t _data, void *userdata) {
         if (r < 0)
                 return r;
 
-        r = notice_if_method_experimental(&vl, url, method);
+        r = notice_if_method_marked(&vl, url, method);
         if (r < 0)
                 return r;
+
+        /* Always accept fds, as otherwise the server fails to send replies that come with fds. They are
+         * passed to the command if --exec is specified, and closed otherwise. */
+        bool process_fds = false;
+        r = sd_varlink_set_allow_fd_passing_input(vl, true);
+        if (r < 0)
+                log_debug_errno(r, "Unable to enable file descriptor receiving, ignoring: %m");
+        else
+                process_fds = true;
 
         if (arg_push_fds.n_fds > 0) {
                 r = sd_varlink_set_allow_fd_passing_output(vl, true);
@@ -1101,15 +1130,6 @@ static int verb_call(int argc, char *argv[], uintptr_t _data, void *userdata) {
         } else {
                 sd_json_variant *reply = NULL;
                 const char *error = NULL;
-                bool process_fds = false;
-
-                if (arg_exec) {
-                        r = sd_varlink_set_allow_fd_passing_input(vl, true);
-                        if (r < 0)
-                                log_debug_errno(r, "Unable to enable file descriptor receiving, ignoring: %m");
-                        else
-                                process_fds = true;
-                }
 
                 r = sd_varlink_call(vl, method, jp, &reply, &error);
                 if (r < 0)
@@ -1228,7 +1248,7 @@ static int verb_validate_idl(int argc, char *argv[], uintptr_t _data, void *user
         if (r < 0)
                 return log_error_errno(r, "%s:%u:%u: Failed to parse interface description: %m", fname, line, column);
 
-        r = varlink_idl_consistent(vi, LOG_ERR);
+        r = varlink_idl_consistent(vi);
         if (r == -EUCLEAN)
                 return log_error_errno(r, "Interface is inconsistent.");
         if (r == -ENOTUNIQ)
@@ -1248,6 +1268,105 @@ static int verb_validate_idl(int argc, char *argv[], uintptr_t _data, void *user
         return 0;
 }
 
+static int list_registry_directory(Table *table, int dir_fd, const char *dir_path, const char *interface) {
+        int r;
+
+        assert(table);
+        assert(dir_fd >= 0);
+        assert(dir_path);
+
+        /* If 'interface' is NULL this is the registry itself, where the entries are named after the
+         * interface they implement. Otherwise this is the directory of an interface that has several
+         * providers, where the entries are named after the provider. */
+
+        _cleanup_free_ DirectoryEntries *des = NULL;
+        r = readdir_all(dir_fd, RECURSE_DIR_IGNORE_DOT|RECURSE_DIR_ENSURE_TYPE, &des);
+        if (r == -ENOMEM)
+                return log_oom();
+        if (r < 0 && interface) {
+                /* The other interfaces shall still be listed */
+                log_warning_errno(r, "Failed to enumerate '%s', skipping: %m", dir_path);
+                return 0;
+        }
+        if (r < 0)
+                return log_error_errno(r, "Failed to enumerate '%s': %m", dir_path);
+
+        FOREACH_ARRAY(i, des->entries, des->n_entries) {
+                struct dirent *de = *i;
+
+                if (!interface && !varlink_idl_interface_name_is_valid(de->d_name)) {
+                        log_debug("Found file '%s' whose name does not qualify as valid Varlink interface name, "
+                                  "skipping.", de->d_name);
+                        continue;
+                }
+
+                if (interface && (!utf8_is_printable(de->d_name, strlen(de->d_name)) ||
+                                  string_has_cc(de->d_name, /* ok= */ NULL))) {
+                        log_debug("Found file in '%s' whose name does not qualify as provider name, skipping.",
+                                  dir_path);
+                        continue;
+                }
+
+                _cleanup_free_ char *j = path_join(dir_path, de->d_name);
+                if (!j)
+                        return log_oom();
+
+                if (de->d_type == DT_DIR && !interface) {
+                        _cleanup_close_ int fd = xopenat(dir_fd, de->d_name, O_DIRECTORY|O_NOFOLLOW);
+                        if (fd < 0) {
+                                log_warning_errno(fd, "Failed to open '%s', skipping: %m", j);
+                                continue;
+                        }
+
+                        r = list_registry_directory(table, fd, j, de->d_name);
+                        if (r < 0)
+                                return r;
+
+                        continue;
+                }
+
+                _cleanup_free_ char *address = NULL;
+                switch (de->d_type) {
+                case DT_LNK: {
+                        _cleanup_free_ char *resolved = NULL;
+
+                        r = chase(j, /* root= */ NULL, CHASE_MUST_BE_SOCKET, &resolved, /* ret_fd= */ NULL);
+                        if (r < 0) {
+                                /* A service may be linked from a directory that is private on purpose, do
+                                 * not bother unprivileged callers with that. */
+                                log_full_errno(r == -EACCES ? LOG_DEBUG : LOG_WARNING, r,
+                                               "Failed to resolve '%s', skipping: %m", j);
+                                continue;
+                        }
+
+                        address = strjoin("unix:", resolved);
+                        break;
+                }
+
+                case DT_SOCK:
+                        address = strjoin("unix:", j);
+                        break;
+
+                default:
+                        log_debug("Ignoring inode '%s' of unexpected type.", j);
+                        continue;
+                }
+
+                if (!address)
+                        return log_oom();
+
+                r = table_add_many(
+                                table,
+                                TABLE_STRING, interface ?: de->d_name,
+                                TABLE_STRING, address,
+                                TABLE_STRING, interface ? de->d_name : NULL);
+                if (r < 0)
+                        return table_log_add_error(r);
+        }
+
+        return 0;
+}
+
 VERB_NOARG(verb_list_registry, "list-registry", "Show list of services in the service registry");
 static int verb_list_registry(int argc, char *argv[], uintptr_t _data, void *userdata) {
         int r;
@@ -1259,77 +1378,21 @@ static int verb_list_registry(int argc, char *argv[], uintptr_t _data, void *use
         if (r < 0)
                 return log_error_errno(r, "Failed to determine registry path: %m");
 
-        _cleanup_(table_unrefp) Table *table = table_new("interface", "entrypoint");
+        _cleanup_(table_unrefp) Table *table = table_new("interface", "entrypoint", "provider");
         if (!table)
                 return log_oom();
 
-        (void) table_set_sort(table, (size_t) 0);
+        (void) table_set_sort(table, (size_t) 0, (size_t) 2);
+        table_set_ersatz_string(table, TABLE_ERSATZ_DASH);
 
         _cleanup_close_ int regfd = xopenat(AT_FDCWD, reg_path, O_DIRECTORY);
-        if (regfd < 0)  {
+        if (regfd < 0) {
                 if (regfd != -ENOENT)
                         return log_error_errno(regfd, "Failed to open '%s': %m", reg_path);
         } else {
-                _cleanup_free_ DirectoryEntries *des = NULL;
-                r = readdir_all(regfd, RECURSE_DIR_IGNORE_DOT|RECURSE_DIR_ENSURE_TYPE, &des);
+                r = list_registry_directory(table, regfd, reg_path, /* interface= */ NULL);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to enumerate '%s': %m", reg_path);
-
-                FOREACH_ARRAY(i, des->entries, des->n_entries) {
-                        struct dirent *de = *i;
-
-                        if (!varlink_idl_interface_name_is_valid(de->d_name)) {
-                                log_debug("Found file '%s' whose names does not qualify as valid Varlink interface name, skipping.", de->d_name);
-                                continue;
-                        }
-
-                        _cleanup_free_ char *j = path_join(reg_path, de->d_name);
-                        if (!j)
-                                return log_oom();
-
-                        switch (de->d_type) {
-                        case DT_LNK: {
-                                _cleanup_free_ char *resolved = NULL;
-
-                                r = chase(j, /* root= */ NULL, CHASE_MUST_BE_SOCKET, &resolved, /* ret_fd= */ NULL);
-                                if (r < 0) {
-                                        log_warning_errno(r, "Failed to resolve '%s', skipping: %m", j);
-                                        continue;
-                                }
-
-                                _cleanup_free_ char *address = strjoin("unix:", resolved);
-                                if (!address)
-                                        return log_oom();
-
-                                r = table_add_many(
-                                                table,
-                                                TABLE_STRING, de->d_name,
-                                                TABLE_STRING, address);
-                                if (r < 0)
-                                        return r;
-
-                                break;
-                        }
-
-                        case DT_SOCK: {
-                                _cleanup_free_ char *address = strjoin("unix:", j);
-                                if (!address)
-                                        return log_oom();
-
-                                r = table_add_many(
-                                                table,
-                                                TABLE_STRING, de->d_name,
-                                                TABLE_STRING, address);
-                                if (r < 0)
-                                        return r;
-
-                                break;
-                        }
-
-                        default:
-                                log_debug("Ignoring inode '%s' of unexpected type.", de->d_name);
-                        }
-                }
+                        return r;
         }
 
         if (!table_isempty(table) || sd_json_format_enabled(arg_json_format_flags)) {

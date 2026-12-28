@@ -1120,6 +1120,14 @@ static int manager_bind_varlink(Manager *m) {
         if (r < 0)
                 return log_error_errno(r, "Failed to extract filename from socket path '%s': %m", socket_path);
 
+        /* A debug instance is not something to advertise system-wide */
+        if (!suffix) {
+                r = varlink_registry_link_provider("io.systemd.UserDatabase", m->userdb_service, socket_path);
+                if (r < 0)
+                        log_warning_errno(r, "Failed to link '%s' into the varlink registry, ignoring: %m",
+                                          socket_path);
+        }
+
         /* Avoid recursion */
         if (setenv("SYSTEMD_BYPASS_USERDB", m->userdb_service, 1) < 0)
                 return log_error_errno(errno, "Failed to set $SYSTEMD_BYPASS_USERDB: %m");
@@ -1136,7 +1144,7 @@ static int on_notify_socket(sd_event_source *s, int fd, uint32_t revents, void *
         _cleanup_(fdset_free_asyncp) FDSet *passed_fds = NULL;
         _cleanup_(pidref_done) PidRef sender = PIDREF_NULL;
         _cleanup_strv_free_ char **l = NULL;
-        r = notify_recv_with_fds_strv(fd, &l, /* ret_ucred= */ NULL, &sender, &passed_fds);
+        r = notify_recv_with_fds_strv(fd, /* flags= */ 0, &l, /* ret_ucred= */ NULL, &sender, &passed_fds);
         if (r == -EAGAIN)
                 return 0;
         if (r < 0)

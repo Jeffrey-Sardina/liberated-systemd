@@ -230,10 +230,19 @@ evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnPredatorPHN16-71:*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnPredatorPHN16-72:*
  KEYBOARD_KEY_66=micmute                                # Microphone mute button
 
+# Predator PHN16-73
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnPredatorPHN16-73:*
+ KEYBOARD_KEY_66=micmute                                # Microphone mute button
+ KEYBOARD_KEY_f5=prog1                                  # PredatorSense button
+
 # Nitro AN515-47
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnNitro*AN*515-47:pvr*
  KEYBOARD_KEY_66=micmute                                # Microphone mute button
  KEYBOARD_KEY_f5=prog1                                  # NitroSense button
+
+# Nitro AN515-56
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnNitro*AN*515-56:pvr*
+ KEYBOARD_KEY_8a=micmute                                # Microphone mute button
 
 # Nitro AN515-58
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnAcer*:pnNitro*AN*515-58:pvr*
@@ -350,6 +359,16 @@ evdev:name:AT Translated Set 2 keyboard:dmi:*:svnAYANEO:*
 
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svn*BenQ*:pn*Joybook*R22*:*
  KEYBOARD_KEY_6e=wlan
+
+###########################################################
+# BTC
+###########################################################
+
+# 9019URF USB Multimedia Cordless Kit (046e:5250)
+# Left Shift also emits KEY_102ND (HID usage 0x64) shortly before
+# the Shift itself, typing a stray character instead of shifting.
+evdev:input:b0003v046Ep5250*
+ KEYBOARD_KEY_70064=unknown
 
 ###########################################################
 # Casper
@@ -734,9 +753,13 @@ evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*[pP][aA][vV][iI][lL][iI][oO
  KEYBOARD_KEY_d9=unknown
  KEYBOARD_KEY_d2=sysrq                                  # Fn+Print = SYSRQ
 
-# Pavilion gaming 15-dk* (lid keys)
+# Pavilion gaming 15-dk* / 15-ec1* / 15-ec2* (lid keys)
 evdev:atkbd:dmi:bvn*:bvr*:bd*:br*:efr*:svnHP:pnHPPavilionGamingLaptop15-dk1*:*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:br*:efr*:svnHP:pnHPPavilionGamingLaptop15-dk0*:*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:br*:efr*:svnHP:pnHPPavilionGamingLaptop15-ec1*:*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:br*:efr*:svnHP:pnHPPavilionGamingLaptop15-ec2*:*
+# HP Laptop 15-dw1xxx (lid keys)
+evdev:atkbd:dmi:bvn*:bvr*:bd*:br*:efr*:svnHP:pnHPLaptop15-dw1*:*
  KEYBOARD_KEY_d7=unknown
  KEYBOARD_KEY_d8=unknown
 
@@ -991,6 +1014,21 @@ evdev:input:b0005v03F0p854Ae044C*
  KEYBOARD_KEY_700fe=macro5
 
 ##########################################################
+# HONOR
+##########################################################
+
+# MagicBook Pro 16 (2024): the EC sends a dummy scancode 0xf7 together with
+# every hotkey that is reported through WMI (huawei-wmi)
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHONOR:pnDRA-XX:*
+ KEYBOARD_KEY_f7=unknown
+
+# MagicBook Pro 14 (2025): the EC sends dummy scancodes 0xe078 and 0xf8 together
+# with hotkeys that are reported through WMI (huawei-wmi)
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHONOR:pnFMB-P:*
+ KEYBOARD_KEY_e078=unknown
+ KEYBOARD_KEY_f8=unknown
+
+##########################################################
 # Huawei
 ##########################################################
 
@@ -1010,6 +1048,14 @@ evdev:atkbd:dmi:bvn*:bvr*:svnHUAWEI*:pnMRGFG-XX:*
  KEYBOARD_KEY_a0=!mute                                  # Mute, no release event sent
 
 evdev:name:Huawei WMI hotkeys:dmi:bvn*:bvr*:bd*:svnHUAWEI*:pnMRGFG-XX:*
+ KEYBOARD_KEY_284=reserved                              # Mute, also emitted by the AT keyboard, ignore
+
+# Huawei MateBook 16s (CREF-XX)
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHUAWEI*:pnCREF-XX:*
+ KEYBOARD_KEY_a0=!mute                                  # Mute, no release event sent
+ KEYBOARD_KEY_f8=fn
+
+evdev:name:Huawei WMI hotkeys:dmi:bvn*:bvr*:bd*:svnHUAWEI*:pnCREF-XX:*
  KEYBOARD_KEY_284=reserved                              # Mute, also emitted by the AT keyboard, ignore
 
 ###########################################################
@@ -1053,6 +1099,14 @@ evdev:input:b0003v04B3p301[89]*
  KEYBOARD_KEY_900f4=brightnessup
  KEYBOARD_KEY_900f5=brightnessdown
  KEYBOARD_KEY_900f8=zoom
+
+###########################################################
+# Intel
+###########################################################
+
+# Intel NUC X15 LAPKC71E
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnIntel(R)ClientSystems:pnLAPKC71E:*
+ KEYBOARD_KEY_f8=fn
 
 ###########################################################
 # Inventec
@@ -1222,8 +1276,14 @@ evdev:name:Ideapad extra buttons:dmi:*:svnLENOVO:pn21MV:pvrThinkBook14G7ARP:*
 
 # Lenovo ThinkBook 16 G7 ARP (Type 21MW)
 # Lenovo ThinkBook 14 G7 IML (Type 21MR)
+# Lenovo ThinkBook 14 2-in-1 G4 IML (Type 21MX)
+# Lenovo ThinkBook 16 G9 AHP (Type 21UT)
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnLENOVO*:pn21MW*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnLENOVO*:pn21MR*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnLENOVO*:pn21MX*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnLENOVO*:pn21UT*:pvr*
+# Lenovo Yoga 9 15IMH5 (Type 82DE)
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnLENOVO:pn82DE:pvrYoga915IMH5:*
  KEYBOARD_KEY_ae=!volumedown
  KEYBOARD_KEY_b0=!volumeup
 
@@ -1509,6 +1569,10 @@ evdev:input:b0005v046DpB317*
 # Logitech K950
 evdev:input:b0005v046DpB388*
  KEYBOARD_KEY_100e1=micmute                             # Mic-mute key emits BTN_0
+
+# Logitech MX Keys S
+evdev:input:b0005v046DpB378*
+ KEYBOARD_KEY_100e1=micmute                             # Mic-mute key emits BTN_MISC
 
 # iTouch
 evdev:input:b0003v046DpC308*

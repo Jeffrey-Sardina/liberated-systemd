@@ -16,6 +16,7 @@ at_exit() {
     mountpoint -q /var/lib/machines && timeout 30 bash -c "until umount /var/lib/machines; do sleep .5; done"
     [[ -n "${NSPAWN_FRAGMENT:-}" ]] && rm -f "/etc/systemd/nspawn/$NSPAWN_FRAGMENT" "/var/lib/machines/$NSPAWN_FRAGMENT"
     rm -f /run/systemd/nspawn/*.nspawn
+    rm -rf /run/machines/container-broken
 }
 
 trap at_exit EXIT
@@ -35,9 +36,14 @@ for i in {0..4}; do
     create_dummy_container "/var/lib/machines/container$i"
     machinectl start "container$i"
 done
+
+# A container that fails to start must make machinectl start fail and log the job failure
+mkdir -p /run/machines/container-broken
+(! machinectl start container-broken) |& grep -F "Job for systemd-nspawn@container-broken.service failed" >/dev/null
+
 # Create one "long running" container with some basic signal handling
 create_dummy_container /var/lib/machines/long-running
-cat >/var/lib/machines/long-running/sbin/init <<\EOF
+cat >/var/lib/machines/long-running/sbin/init <<'EOF'
 #!/usr/bin/env bash
 
 set -x
@@ -358,6 +364,26 @@ timeout 30 bash -c "until varlinkctl call /run/systemd/machine/io.systemd.Machin
 varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Unregister '{"name": "registered-container"}'
 timeout 30 bash -c "while varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List '{\"name\":\"registered-container\"}'; do sleep 0.5; done"
 
+# test io.systemd.Machine.Register with allocateUnit: the reply only comes once the leader is in the scope
+sleep infinity &
+leader=$!
+varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Register "{\"name\": \"allocated\", \"class\": \"container\", \"leader\": $leader, \"allocateUnit\": true}"
+grep '/machine-allocated\.scope$' "/proc/$leader/cgroup" >/dev/null
+varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Terminate '{"name": "allocated"}'
+timeout 30 bash -c "while varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List '{\"name\":\"allocated\"}'; do sleep 0.5; done"
+wait "$leader" || :
+
+# same with a oneway call, which gets no reply at all. machined looks up the caller when it dispatches the
+# call, so keep the connection open for a bit instead of using varlinkctl --oneway, which exits right away.
+sleep infinity &
+leader=$!
+printf '%s\0' "{\"method\": \"io.systemd.Machine.Register\", \"oneway\": true, \"parameters\": {\"name\": \"allocated\", \"class\": \"container\", \"leader\": $leader, \"allocateUnit\": true}}" |
+    socat -t 5 - UNIX-CONNECT:/run/systemd/machine/io.systemd.Machine
+timeout 30 bash -c "until grep '/machine-allocated\.scope$' /proc/$leader/cgroup >/dev/null; do sleep 0.5; done"
+varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Terminate '{"name": "allocated"}'
+timeout 30 bash -c "while varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List '{\"name\":\"allocated\"}'; do sleep 0.5; done"
+wait "$leader" || :
+
 # test io.systemd.Machine.List with sshAddress and sshPrivateKeyPath fields
 varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Register '{"name": "registered-container", "class": "container", "sshAddress": "localhost", "sshPrivateKeyPath": "/non-existent"}'
 timeout 30 bash -c "until varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List '{\"name\":\"registered-container\"}'; do sleep 0.5; done"
@@ -367,7 +393,7 @@ varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Unreg
 
 # test io.systemd.Machine.List with addresses, OSRelease, and UIDShift fields
 create_dummy_container "/var/lib/machines/container-without-os-release"
-cat >>/var/lib/machines/container-without-os-release/sbin/init <<\EOF
+cat >>/var/lib/machines/container-without-os-release/sbin/init <<'EOF'
 #!/usr/bin/env bash
 
 set -x

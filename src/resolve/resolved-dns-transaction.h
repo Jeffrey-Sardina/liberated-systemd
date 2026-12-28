@@ -105,6 +105,10 @@ typedef struct DnsTransaction {
 
         bool seen_timeout:1;
 
+        /* Set when clamp_feature_level_servfail was applied because of an authoritative empty NXDOMAIN
+         * reply with OPT, rather than an error rcode. Such a clamp is never made permanent on the server. */
+        bool clamp_feature_level_nxdomain:1;
+
         /* Query candidates this transaction is referenced by and that
          * shall be notified about this specific transaction
          * completing. */
@@ -155,6 +159,8 @@ int dns_transaction_stream_new(
                 DnsStream **ret);
 
 int dns_transaction_go(DnsTransaction *t);
+
+bool dns_icmp_error_is_ignorable(int error);
 
 void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypted);
 void dns_transaction_complete(DnsTransaction *t, DnsTransactionState state);

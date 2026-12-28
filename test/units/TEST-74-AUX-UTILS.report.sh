@@ -708,6 +708,17 @@ testcase_generate() {
     assert_fail "$REPORT" generate --nonce='!!!not base64!!!' io.systemd.Manager.UnitsTotal
 }
 
+testcase_upload_url_validation() {
+    # --url= must reject anything that is not a valid http:// or https:// URL
+    # Verify the error message mentions HTTP(S)
+    assert_fail "$REPORT" upload --url=file:///tmp/test.txt 2>&1 | grep "Invalid HTTP(S) URL" >/dev/null
+    assert_fail "$REPORT" upload --url=ftp://example.com/report 2>&1 | grep "Invalid HTTP(S) URL" >/dev/null
+    assert_fail "$REPORT" upload --url=example.com 2>&1 | grep "Invalid HTTP(S) URL" >/dev/null
+
+    # Verify empty url error message mentions `/run/systemd/report.upload`
+    assert_fail "$REPORT" upload --url= 2>&1 | grep "via /run/systemd/report.upload" >/dev/null
+}
+
 testcase_upload_http() {
     trap 'systemctl stop fake-report-server' EXIT
 
@@ -1002,6 +1013,12 @@ testcase_sign_plain() {
     # /run/systemd/report.sign/ directory pointing at the same socket).
     varlinkctl info /run/systemd/report/io.systemd.Report.SignPlain
     varlinkctl list-methods /run/systemd/report/io.systemd.Report.SignPlain
+
+    # Both are linked into the varlink registry too
+    varlinkctl list-registry -j |
+        jq -e 'any(.[]; .interface == "io.systemd.Report.Signer" and .provider == "plain")'
+    varlinkctl list-registry -j |
+        jq -e 'any(.[]; .interface == "io.systemd.Metrics" and .provider == "io.systemd.Report.SignPlain")'
 
     # The exposed public key must be the very key persisted on disk.
     sign_metrics="$(varlinkctl call --more /run/systemd/report/io.systemd.Report.SignPlain io.systemd.Metrics.List {})"

@@ -196,6 +196,23 @@ static inline int setsockopt_int(int fd, int level, int optname, int value) {
 
 int getsockopt_int(int fd, int level, int optname, int *ret);
 
+typedef enum XSocketFlags {
+        XSOCKET_ACCEPT_FD0 = 1 << 0, /* AF_UNIX: accept fds on ret[0] of a pair */
+        XSOCKET_ACCEPT_FD1 = 1 << 1, /* AF_UNIX: accept fds on ret[1] of a pair */
+        /* AF_UNIX: accept fds on the socket, or on both ends of a pair. xsocket_full() takes only this. */
+        XSOCKET_ACCEPT_FD  = XSOCKET_ACCEPT_FD0|XSOCKET_ACCEPT_FD1,
+} XSocketFlags;
+
+int xsocket_full(int family, int type, int protocol, XSocketFlags flags);
+static inline int xsocket(int family, int type, int protocol) {
+        return xsocket_full(family, type, protocol, /* flags= */ 0);
+}
+
+int xsocketpair_full(int family, int type, int protocol, XSocketFlags flags, int ret[static 2]);
+static inline int xsocketpair(int family, int type, int protocol, int ret[static 2]) {
+        return xsocketpair_full(family, type, protocol, /* flags= */ 0, ret);
+}
+
 int socket_bind_to_ifname(int fd, const char *ifname);
 int socket_bind_to_ifindex(int fd, int ifindex);
 
@@ -225,6 +242,7 @@ static inline ssize_t recvmsg_safe(int sockfd, struct msghdr *msg, int flags) {
 int socket_get_family(int fd);
 int socket_set_recvpktinfo(int fd, int af, bool b);
 int socket_set_unicast_if(int fd, int af, int ifi);
+int socket_enable_passcred_passpidfd(int fd);
 
 int socket_set_option(int fd, int af, int opt_ipv4, int opt_ipv6, int val);
 static inline int socket_set_recverr(int fd, int af, bool b) {
@@ -248,10 +266,13 @@ static inline int socket_set_recvfragsize(int fd, int af, bool b) {
 
 int socket_get_mtu(int fd, int af, size_t *ret);
 
+int socket_dequeue_error(int fd, int *ret_error);
+
 /* an initializer for struct ucred that initialized all fields to the invalid value appropriate for each */
 #define UCRED_INVALID { .pid = 0, .uid = UID_INVALID, .gid = GID_INVALID }
 
 int connect_unix_path(int fd, int dir_fd, const char *path);
+int bind_unix_path(int fd, int dir_fd, const char *path);
 
 static inline bool VSOCK_CID_IS_REGULAR(unsigned cid) {
         /* Refuse special CID values */
@@ -284,6 +305,18 @@ int netlink_socket_get_multicast_groups(int fd, size_t *ret_len, uint32_t **ret_
 int socket_get_cookie(int fd, uint64_t *ret);
 
 void cmsg_close_all(struct msghdr *mh);
+
+typedef enum CmsgPidRefFlags {
+        /* If no pidfd could be allocated for the sender (e.g. because it has been reaped already), return a
+         * PID-only PidRef (i.e. referring to a PID that might have been recycled already) instead of
+         * failing */
+        CMSG_PIDREF_ALLOW_PID_ONLY = 1 << 0,
+        /* If SCM_PIDFD is absent, try pidfd_open() on the PID from SCM_CREDENTIALS. This is racy
+         * and must not be used for authentication. */
+        CMSG_PIDREF_TRY_PIDFD_OPEN = 1 << 1,
+} CmsgPidRefFlags;
+
+int cmsg_get_pidref(struct msghdr *mh, CmsgPidRefFlags flags, PidRef *ret_pidref, struct ucred *ret_ucred);
 
 int tos_to_priority(uint8_t tos);
 

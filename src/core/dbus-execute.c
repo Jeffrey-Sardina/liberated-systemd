@@ -1883,7 +1883,7 @@ int bus_exec_context_set_transient_property(
                 _cleanup_(mount_options_free_allp) MountOptions *options = NULL;
                 _cleanup_free_ char *format_str = NULL;
 
-                r = bus_read_mount_options(message, reterr_error, &options, &format_str, " ");
+                r = bus_read_mount_options(message, reterr_error, &options, &format_str, /* in_out_format_len= */ NULL, " ");
                 if (r < 0)
                         return r;
 
@@ -3712,55 +3712,16 @@ int bus_exec_context_set_transient_property(
                               "ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths", "NoExecPaths",
                               "ExtensionDirectories")) {
                 _cleanup_strv_free_ char **l = NULL;
-                char ***dirs;
 
                 r = sd_bus_message_read_strv(message, &l);
                 if (r < 0)
                         return r;
 
-                STRV_FOREACH(p, l) {
-                        char *i = *p;
-                        size_t offset;
-
-                        offset = i[0] == '-';
-                        offset += i[offset] == '+';
-                        if (!path_is_absolute(i + offset))
-                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s", name);
-
-                        path_simplify(i + offset);
-                }
-
-                if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
-                        if (STR_IN_SET(name, "ReadWriteDirectories", "ReadWritePaths"))
-                                dirs = &c->read_write_paths;
-                        else if (STR_IN_SET(name, "ReadOnlyDirectories", "ReadOnlyPaths"))
-                                dirs = &c->read_only_paths;
-                        else if (streq(name, "ExecPaths"))
-                                dirs = &c->exec_paths;
-                        else if (streq(name, "NoExecPaths"))
-                                dirs = &c->no_exec_paths;
-                        else if (streq(name, "ExtensionDirectories"))
-                                dirs = &c->extension_directories;
-                        else /* "InaccessiblePaths" */
-                                dirs = &c->inaccessible_paths;
-
-                        if (strv_isempty(l)) {
-                                *dirs = strv_free(*dirs);
-                                unit_write_settingf(u, flags, name, "%s=", name);
-                        } else {
-                                _cleanup_free_ char *joined = NULL;
-
-                                joined = unit_concat_strv(l, UNIT_ESCAPE_SPECIFIERS);
-                                if (!joined)
-                                        return -ENOMEM;
-
-                                r = strv_extend_strv(dirs, l, /* filter_duplicates= */ true);
-                                if (r < 0)
-                                        return r;
-
-                                unit_write_settingf(u, flags, name, "%s=%s", name, joined);
-                        }
-                }
+                r = exec_context_apply_namespace_paths(u, c, name, l, flags);
+                if (r == -EINVAL)
+                        return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Invalid %s", name);
+                if (r < 0)
+                        return r;
 
                 return 1;
 
@@ -4105,7 +4066,7 @@ int bus_exec_context_set_transient_property(
         } else if (streq(name, "MountImages")) {
                 _cleanup_free_ char *format_str = NULL;
                 MountImage *mount_images = NULL;
-                size_t n_mount_images = 0;
+                size_t n_mount_images = 0, format_len = 0;
 
                 CLEANUP_ARRAY(mount_images, n_mount_images, mount_image_free_array);
 
@@ -4144,14 +4105,12 @@ int bus_exec_context_set_transient_property(
                         if (!destination_escaped)
                                 return -ENOMEM;
 
-                        r = strextendf_with_separator(&format_str, " ", "%s%s:%s",
-                                                      permissive ? "-" : "",
-                                                      source_escaped,
-                                                      destination_escaped);
+                        r = strextendf_full(&format_str, &format_len, " ", "%s%s:%s",
+                                            permissive ? "-" : "", source_escaped, destination_escaped);
                         if (r < 0)
                                 return r;
 
-                        r = bus_read_mount_options(message, reterr_error, &options, &format_str, ":");
+                        r = bus_read_mount_options(message, reterr_error, &options, &format_str, &format_len, ":");
                         if (r < 0)
                                 return r;
 
@@ -4208,7 +4167,7 @@ int bus_exec_context_set_transient_property(
         } else if (streq(name, "ExtensionImages")) {
                 _cleanup_free_ char *format_str = NULL;
                 MountImage *extension_images = NULL;
-                size_t n_extension_images = 0;
+                size_t n_extension_images = 0, format_len = 0;
 
                 CLEANUP_ARRAY(extension_images, n_extension_images, mount_image_free_array);
 
@@ -4240,12 +4199,12 @@ int bus_exec_context_set_transient_property(
                         if (!source_escaped)
                                 return -ENOMEM;
 
-                        r = strextendf_with_separator(&format_str, " ", "%s%s",
-                                                      permissive ? "-" : "", source_escaped);
+                        r = strextendf_full(&format_str, &format_len, " ", "%s%s",
+                                            permissive ? "-" : "", source_escaped);
                         if (r < 0)
                                 return r;
 
-                        r = bus_read_mount_options(message, reterr_error, &options, &format_str, ":");
+                        r = bus_read_mount_options(message, reterr_error, &options, &format_str, &format_len, ":");
                         if (r < 0)
                                 return r;
 

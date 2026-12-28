@@ -160,6 +160,7 @@ static Manager* manager_free(Manager *m) {
         sd_device_monitor_unref(m->device_monitor);
         sd_device_monitor_unref(m->device_vcsa_monitor);
         sd_device_monitor_unref(m->device_button_monitor);
+        sd_device_monitor_unref(m->device_dock_monitor);
         sd_device_monitor_unref(m->device_uaccess_monitor);
 
         strv_free(m->device_trigger_args);
@@ -218,6 +219,30 @@ static int manager_enumerate_devices(Manager *m) {
         }
 
         return r;
+}
+
+static int manager_enumerate_docks(Manager *m) {
+        _cleanup_(sd_device_enumerator_unrefp) sd_device_enumerator *e = NULL;
+        int r;
+
+        assert(m);
+
+        r = sd_device_enumerator_new(&e);
+        if (r < 0)
+                return r;
+
+        r = sd_device_enumerator_add_match_tag(e, "docked");
+        if (r < 0)
+                return r;
+
+        FOREACH_DEVICE(e, d)
+                if (sd_device_has_current_tag(d, "docked") > 0) {
+                        m->has_dock_device = true;
+                        return 0;
+                }
+
+        m->has_dock_device = false;
+        return 0;
 }
 
 static int manager_enumerate_buttons(Manager *m) {
@@ -659,12 +684,9 @@ static int manager_dispatch_seat_udev(sd_device_monitor *monitor, sd_device *dev
 
         assert(device);
 
-        /* If the event is triggered by us, do not try to start the relevant seat again. Otherwise, starting
-         * the seat may trigger uevents again again again... */
-        r = manager_process_device_triggered_by_seat(m, device);
-        if (r < 0)
-                log_device_warning_errno(device, r, "Failed to process seat device event triggered by us, ignoring: %m");
-        if (r != 0)
+        /* Ignore the uevents triggered by us, as they are tracked by manager_dispatch_uaccess_udev(). Seat
+         * assignment changes are expected to be announced by other uevents. */
+        if (device_triggered_by_seat(device))
                 return 0;
 
         r = manager_process_seat_device(m, device);
@@ -680,19 +702,16 @@ static int manager_dispatch_device_udev(sd_device_monitor *monitor, sd_device *d
 
         assert(device);
 
+        /* Ignore the uevents triggered by us, as they are tracked by manager_dispatch_uaccess_udev(). Seat
+         * assignment changes are expected to be announced by other uevents. */
+        if (device_triggered_by_seat(device))
+                return 0;
+
         /* If the device currently has "master-of-seat" tag, then it has been or will be processed by
          * manager_dispatch_seat_udev(). */
         r = sd_device_has_current_tag(device, "master-of-seat");
         if (r < 0)
                 log_device_warning_errno(device, r, "Failed to check if the device currently has master-of-seat tag, ignoring: %m");
-        if (r != 0)
-                return 0;
-
-        /* If the event is triggered by us, do not try to start the relevant seat again. Otherwise, starting
-         * the seat may trigger uevents again again again... */
-        r = manager_process_device_triggered_by_seat(m, device);
-        if (r < 0)
-                log_device_warning_errno(device, r, "Failed to process seat device event triggered by us, ignoring: %m");
         if (r != 0)
                 return 0;
 
@@ -708,22 +727,6 @@ static int manager_dispatch_uaccess_udev(sd_device_monitor *monitor, sd_device *
         int r;
 
         assert(device);
-
-        /* If the device currently has "master-of-seat" tag, then it has been or will be processed by
-         * manager_dispatch_seat_udev(). */
-        r = sd_device_has_current_tag(device, "master-of-seat");
-        if (r < 0)
-                log_device_warning_errno(device, r, "Failed to check if the device currently has master-of-seat tag, ignoring: %m");
-        if (r != 0)
-                return 0;
-
-        /* If the device is in input, graphics, or drm, then the event has been or will be processed by
-         * manager_dispatch_device_udev(). */
-        r = device_in_subsystem(device, "input", "graphics", "drm");
-        if (r < 0)
-                log_device_warning_errno(device, r, "Failed to check device subsystem, ignoring: %m");
-        if (r != 0)
-                return 0;
 
         r = manager_process_device_triggered_by_seat(m, device);
         if (r < 0)
@@ -751,6 +754,19 @@ static int manager_dispatch_vcsa_udev(sd_device_monitor *monitor, sd_device *dev
 
         if (device_for_action(device, SD_DEVICE_REMOVE))
                 seat_preallocate_vts(m->seat0);
+
+        return 0;
+}
+
+static int manager_dispatch_dock_udev(sd_device_monitor *monitor, sd_device *device, void *userdata) {
+        Manager *m = ASSERT_PTR(userdata);
+        int r;
+
+        assert(device);
+
+        r = manager_enumerate_docks(m);
+        if (r < 0)
+                log_device_warning_errno(device, r, "Failed to refresh dock state, ignoring: %m");
 
         return 0;
 }
@@ -976,6 +992,7 @@ static int manager_connect_udev(Manager *m) {
         assert(!m->device_uaccess_monitor);
         assert(!m->device_vcsa_monitor);
         assert(!m->device_button_monitor);
+        assert(!m->device_dock_monitor);
 
         r = sd_device_monitor_new(&m->device_seat_monitor);
         if (r < 0)
@@ -1032,6 +1049,24 @@ static int manager_connect_udev(Manager *m) {
                 return r;
 
         (void) sd_device_monitor_set_description(m->device_uaccess_monitor, "uaccess");
+
+        r = sd_device_monitor_new(&m->device_dock_monitor);
+        if (r < 0)
+                return r;
+
+        r = sd_device_monitor_filter_add_match_tag(m->device_dock_monitor, "docked");
+        if (r < 0)
+                return r;
+
+        r = sd_device_monitor_attach_event(m->device_dock_monitor, m->event);
+        if (r < 0)
+                return r;
+
+        r = sd_device_monitor_start(m->device_dock_monitor, manager_dispatch_dock_udev, m);
+        if (r < 0)
+                return r;
+
+        (void) sd_device_monitor_set_description(m->device_dock_monitor, "dock");
 
         /* Don't watch keys if nobody cares */
         if (!manager_all_buttons_ignored(m)) {
@@ -1211,7 +1246,7 @@ static int manager_dispatch_reload_signal(sd_event_source *s, const struct signa
         (void) notify_reloading();
 
         manager_reset_config(m);
-        r = manager_parse_config_file(m);
+        r = manager_parse_config_file(m, /* root= */ NULL);
         if (r < 0)
                 log_warning_errno(r, "Failed to parse config file, using defaults: %m");
         else
@@ -1289,6 +1324,10 @@ static int manager_startup(Manager *m) {
         r = manager_enumerate_inhibitors(m);
         if (r < 0)
                 log_warning_errno(r, "Inhibitor enumeration failed: %m");
+
+        r = manager_enumerate_docks(m);
+        if (r < 0)
+                log_warning_errno(r, "Dock enumeration failed: %m");
 
         r = manager_enumerate_buttons(m);
         if (r < 0)
@@ -1413,7 +1452,7 @@ static int run(int argc, char *argv[]) {
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate manager object: %m");
 
-        (void) manager_parse_config_file(m);
+        (void) manager_parse_config_file(m, /* root= */ NULL);
 
         r = manager_startup(m);
         if (r < 0)

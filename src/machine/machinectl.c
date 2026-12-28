@@ -833,7 +833,7 @@ static int verb_start_machine(int argc, char *argv[], uintptr_t _data, void *use
                         return log_oom();
         }
 
-        r = bus_wait_for_jobs(w, arg_quiet);
+        r = bus_wait_for_jobs(w, arg_quiet ? 0 : BUS_WAIT_JOBS_LOG_ERROR);
         if (r < 0)
                 return r;
 
@@ -886,7 +886,7 @@ static int process_forward(sd_event *event, sd_bus_slot *machine_removed_slot, i
         assert(master >= 0);
         assert(name);
 
-        if (!arg_quiet) {
+        if (!arg_quiet && ptyfwd_allow_hotkeys()) {
                 if (streq(name, ".host"))
                         log_info("Connected to the local host. Press ^] three times within 1s to exit session.");
                 else
@@ -2503,9 +2503,9 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                         break;
 
                 OPTION('o', "output", "STRING",
-                       "Change journal output mode (short, short-precise, short-iso, "
-                       "short-iso-precise, short-full, short-monotonic, short-unix, short-delta, "
-                       "json, json-pretty, json-sse, json-seq, cat, verbose, export, with-unit)"):
+                       "Change journal output mode (short, short-precise, short-iso, short-iso-precise, "
+                       "short-full, short-monotonic, short-boottime, short-unix, short-delta, json, "
+                       "json-pretty, json-sse, json-seq, cat, verbose, export, with-unit)"):
                         if (streq(opts.arg, "help"))
                                 return DUMP_STRING_TABLE(output_mode, OutputMode, _OUTPUT_MODE_MAX);
 

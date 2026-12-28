@@ -13,6 +13,7 @@
 #include "install.h"
 #include "job.h"
 #include "json-util.h"
+#include "kill.h"
 #include "locale-util.h"
 #include "manager.h"
 #include "object-tags.h"
@@ -20,11 +21,13 @@
 #include "pidref.h"
 #include "scope.h"
 #include "selinux-access.h"
+#include "selinux-util.h"
 #include "service.h"
 #include "set.h"
 #include "strv.h"
 #include "unit-name.h"
 #include "unit.h"
+#include "varlink.h"
 #include "varlink-automount.h"
 #include "varlink-cgroup.h"
 #include "varlink-common.h"
@@ -526,8 +529,10 @@ int vl_method_list_units(sd_varlink *link, sd_json_variant *parameters, sd_varli
         };
 
         Manager *manager = ASSERT_PTR(userdata);
-         _cleanup_(unit_lookup_parameters_done) UnitLookupParameters p = {
-                 .pidref = PIDREF_NULL,
+        _cleanup_(mac_selinux_access_check_context_done) MacSelinuxAccessCheckContext selinux_context = {};
+        bool selinux_context_initialized;
+        _cleanup_(unit_lookup_parameters_done) UnitLookupParameters p = {
+                .pidref = PIDREF_NULL,
         };
         Unit *unit;
         const char *k;
@@ -553,14 +558,24 @@ int vl_method_list_units(sd_varlink *link, sd_json_variant *parameters, sd_varli
         if (r < 0)
                 return r;
 
+        r = mac_selinux_access_check_varlink_context_init(link, &selinux_context);
+        selinux_context_initialized = r >= 0;
+        if (r < 0) {
+                r = log_selinux_enforcing_errno(r, "Failed to initialize SELinux context: %m");
+                if (r < 0)
+                        return r;
+        }
+
         HASHMAP_FOREACH_KEY(unit, k, manager->units) {
                 /* ignore aliases */
                 if (k != unit->id)
                         continue;
 
-                r = mac_selinux_unit_access_check_varlink(unit, link, "status");
-                if (r < 0)
-                        continue; /* silently skip units the caller is not allowed to see */
+                if (selinux_context_initialized) {
+                        r = mac_selinux_unit_access_check_varlink_full(&selinux_context, unit, "status");
+                        if (r < 0)
+                                continue; /* silently skip units the caller is not allowed to see */
+                }
 
                 r = list_unit_one(link, unit);
                 if (r < 0)
@@ -632,7 +647,7 @@ void varlink_job_send_change_signal(Job *j) {
                         SD_JSON_BUILD_PAIR_CALLBACK("job", job_build_json, j));
 }
 
-void varlink_job_detach_client(Job *j) {
+static void varlink_job_detach_client(Job *j) {
         assert(j);
         assert(j->unit);
 
@@ -649,7 +664,7 @@ void varlink_job_detach_client(Job *j) {
         j->varlink_notify_job_changes = false;
 }
 
-void varlink_error_or_close(sd_varlink *link, int error) {
+static void varlink_error_or_close(sd_varlink *link, int error) {
         int r;
 
         assert(link);
@@ -692,146 +707,83 @@ void varlink_job_send_removed_signal(Job *j) {
         }
 }
 
-typedef struct VarlinkJobClient {
-        sd_varlink *varlink;
-        bool notify_job_changes;
-        bool notify_unit_changes;
-} VarlinkJobClient;
-
-static VarlinkJobClient* varlink_job_client_free(VarlinkJobClient *w) {
-        if (!w)
-                return NULL;
-
-        sd_varlink_unref(w->varlink);
-        return mfree(w);
-}
-
-DEFINE_TRIVIAL_CLEANUP_FUNC(VarlinkJobClient*, varlink_job_client_free);
-DEFINE_PRIVATE_HASH_OPS_WITH_VALUE_DESTRUCTOR(
-                varlink_job_client_hash_ops,
-                void, trivial_hash_func, trivial_compare_func,
-                VarlinkJobClient, varlink_job_client_free);
-
-int varlink_job_stash_client_full(
-                Manager *m,
-                uint32_t job_id,
-                sd_varlink *link,
-                bool notify_job_changes,
-                bool notify_unit_changes) {
-
-        int r;
-
-        assert(m);
-        assert(link);
-
-        _cleanup_(varlink_job_client_freep) VarlinkJobClient *w = new(VarlinkJobClient, 1);
-        if (!w)
-                return -ENOMEM;
-
-        *w = (VarlinkJobClient) {
-                .varlink = sd_varlink_ref(link),
-                .notify_job_changes = notify_job_changes,
-                .notify_unit_changes = notify_unit_changes,
-        };
-
-        r = hashmap_ensure_put(&m->stashed_varlink_job_clients, &varlink_job_client_hash_ops, UINT32_TO_PTR(job_id), w);
-        if (r < 0)
-                return r;
-
-        assert(r > 0);
-        TAKE_PTR(w);
-        return 0;
-}
-
-void varlink_job_stash_client(Job *j) {
-        _cleanup_(sd_varlink_unrefp) sd_varlink *link = NULL;
-        int r;
+void varlink_job_coldplug(Job *j) {
+        sd_varlink *link;
 
         assert(j);
         assert(j->manager);
         assert(j->unit);
 
-        /* The connection outlives the reload but the job doesn't, hence keep it by job id for job_coldplug().
-         * On reexecution the connection is serialized instead, see job_serialize(). */
-        if (!j->varlink)
+        /* Picks up the connection of a deserialized job. If the job doesn't survive until here, the
+         * method call is cancelled instead, see varlink_job_cancel_deserialized_client(). */
+
+        _cleanup_free_ char *id = TAKE_PTR(j->deserialized_varlink_connection);
+        bool notify_job_changes = j->deserialized_varlink_notify_job_changes,
+                notify_unit_changes = j->deserialized_varlink_notify_unit_changes;
+        j->deserialized_varlink_notify_job_changes = j->deserialized_varlink_notify_unit_changes = false;
+
+        if (!id)
                 return;
 
-        r = varlink_job_stash_client_full(
-                        j->manager,
-                        j->id,
-                        j->varlink,
-                        j->varlink_notify_job_changes,
-                        j->unit->varlink_unit_change == j->varlink);
-        if (r < 0) {
-                log_unit_warning_errno(j->unit, r, "Failed to stash varlink client of job %" PRIu32 ", sending error reply: %m", j->id);
-                link = sd_varlink_ref(j->varlink);
-                varlink_job_detach_client(j);
-                varlink_error_or_close(link, r);
-        }
-}
-
-void varlink_job_unstash_client(Job *j) {
-        assert(j);
-        assert(j->manager);
-        assert(j->unit);
-
-        _cleanup_(varlink_job_client_freep) VarlinkJobClient *w = NULL;
-
-        w = hashmap_remove(j->manager->stashed_varlink_job_clients, UINT32_TO_PTR(j->id));
-        if (!w)
+        if (manager_varlink_claim_connection(j->manager, id, /* flags= */ 0, &link) < 0)
                 return;
 
         assert(!j->varlink);
+        j->varlink = sd_varlink_ref(link);
+        j->varlink_notify_job_changes = notify_job_changes;
 
-        j->varlink = sd_varlink_ref(w->varlink);
-        j->varlink_notify_job_changes = w->notify_job_changes;
-
-        if (w->notify_unit_changes && !j->unit->varlink_unit_change)
-                j->unit->varlink_unit_change = sd_varlink_ref(w->varlink);
+        if (notify_unit_changes && !j->unit->varlink_unit_change)
+                j->unit->varlink_unit_change = sd_varlink_ref(link);
 }
 
-void varlink_job_drop_stashed_client(Manager *m, sd_varlink *link) {
-        VarlinkJobClient *w;
-        void *id;
+void varlink_job_cancel_deserialized_client(Job *j) {
+        sd_varlink *link;
 
-        assert(m);
-        assert(link);
+        assert(j);
+        assert(j->manager);
 
-        HASHMAP_FOREACH_KEY(w, id, m->stashed_varlink_job_clients)
-                if (w->varlink == link) {
-                        varlink_job_client_free(hashmap_remove(m->stashed_varlink_job_clients, id));
-                        break;
-                }
+        /* A deserialized job that goes away before job_coldplug() picked up its connection, for example
+         * because it couldn't be installed, or because coldplugging another unit cancelled it: complete the
+         * method call with an error, instead of only disconnecting the client. */
+
+        _cleanup_free_ char *id = TAKE_PTR(j->deserialized_varlink_connection);
+        if (!id)
+                return;
+
+        if (manager_varlink_claim_connection(j->manager, id, /* flags= */ 0, &link) < 0)
+                return;
+
+        log_unit_debug(j->unit, "Job %" PRIu32 " went away before its varlink client was picked up again, cancelling the method call.", j->id);
+        varlink_error_or_close(link, -ECANCELED);
 }
 
-void varlink_job_flush_stashed_clients(Manager *m) {
-        VarlinkJobClient *w;
-        void *id;
+void varlink_unit_detach_all_clients(Manager *m) {
+        Unit *u;
+        Job *j;
 
         assert(m);
 
-        /* Closing a connection invokes vl_disconnect(), which removes entries from the manager's stash. */
-        _cleanup_hashmap_free_ Hashmap *clients = TAKE_PTR(m->stashed_varlink_job_clients);
+        /* Called once the manager has been serialized, on reload and on reexecution. The connections of
+         * the varlink clients watching jobs and units are passed on via the serialization, and picked up
+         * again after deserialization, see varlink_job_coldplug(). Hence detach them all in one pass, so
+         * that nothing is sent to them anymore while jobs and units are torn down, and so that closing the
+         * connections doesn't have to search for them one by one.
+         *
+         * If the connections couldn't be serialized, nobody will pick up the method calls watching jobs
+         * again, hence close their connections, so that the clients don't wait for replies that never
+         * come. */
 
-        /* Jobs aren't guaranteed to come back after a reload, e.g. when coldplug cancels them */
-        HASHMAP_FOREACH_KEY(w, id, clients) {
-                const char *k;
-                Unit *u;
+        HASHMAP_FOREACH(j, m->jobs) {
+                _cleanup_(sd_varlink_unrefp) sd_varlink *link = TAKE_PTR(j->varlink);
 
-                log_info("Job %" PRIu32 " did not survive the reload, cancelling its varlink client.", PTR_TO_UINT32(id));
+                j->varlink_notify_job_changes = false;
 
-                HASHMAP_FOREACH_KEY(u, k, m->units) {
-                        if (k != u->id)
-                                continue;
-
-                        if (u->varlink_unit_change == w->varlink) {
-                                u->varlink_unit_change = sd_varlink_unref(u->varlink_unit_change);
-                                break;
-                        }
-                }
-
-                varlink_error_or_close(w->varlink, ECANCELED);
+                if (link && !m->varlink_connections_serialized)
+                        (void) sd_varlink_close(link);
         }
+
+        HASHMAP_FOREACH(u, m->units)
+                u->varlink_unit_change = sd_varlink_unref(u->varlink_unit_change);
 }
 
 static JSON_DISPATCH_ENUM_DEFINE(dispatch_job_mode, JobMode, job_mode_from_string);
@@ -923,6 +875,22 @@ static int dispatch_transient_tags(const char *name, sd_json_variant *variant, s
         return json_dispatch_object_tags(name, variant, flags, ret);
 }
 
+static int dispatch_transient_description(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        const char **description = ASSERT_PTR(userdata);
+        const char *d = NULL;
+        int r;
+
+        r = sd_json_dispatch_const_string(name, variant, flags, &d);
+        if (r < 0)
+                return r;
+
+        if (!unit_description_is_valid(d))
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is not a valid unit description.", strna(name));
+
+        *description = d;
+        return 0;
+}
+
 static int dispatch_transient_cgroup(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
         return transient_cgroup_context_dispatch(variant, &p->cgroup, &p->bad_field);
@@ -1001,7 +969,7 @@ static int dispatch_transient_context_postauth(const char *name, sd_json_variant
         static const sd_json_dispatch_field base_context_dispatch[] = {
                 /* ID is already validated and stored before authorization via dispatch_transient_context_preauth(). */
                 { "ID",          SD_JSON_VARIANT_STRING, NULL,                            0,                                                       0                 },
-                { "Description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,   offsetof(StartTransientContextParameters, description),  SD_JSON_NULLABLE  },
+                { "Description", SD_JSON_VARIANT_STRING, dispatch_transient_description,  offsetof(StartTransientContextParameters, description),  SD_JSON_NULLABLE  },
                 { "Tags",        SD_JSON_VARIANT_ARRAY,  dispatch_transient_tags,         offsetof(StartTransientContextParameters, tags),         SD_JSON_NULLABLE  },
                 { "CollectMode", SD_JSON_VARIANT_STRING, dispatch_collect_mode,           offsetof(StartTransientContextParameters, collect_mode), SD_JSON_NULLABLE  },
                 { "Exec",        SD_JSON_VARIANT_OBJECT, dispatch_transient_exec_context, 0,                                                       SD_JSON_NULLABLE  },
@@ -1161,7 +1129,7 @@ static int varlink_reply_or_watch_unit_job(
         if (j->varlink || (notify_unit_changes && u->varlink_unit_change))
                 return sd_varlink_error(link, VARLINK_ERROR_UNIT_ALREADY_BEING_WATCHED, /* parameters= */ NULL);
 
-        /* Keep the method call around across reexecution, job_serialize() takes care of it */
+        /* Keep the method call around across reexecution and reload, job_serialize() takes care of it */
         r = sd_varlink_set_serialize_pending(link, true);
         if (r < 0)
                 return r;
@@ -1260,6 +1228,8 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                 .notify_job_changes = -1,
                 .notify_unit_changes = -1,
         };
+        _cleanup_(mac_selinux_access_check_context_done) MacSelinuxAccessCheckContext selinux_context = {};
+        bool selinux_context_initialized;
         _cleanup_(sd_bus_error_free) sd_bus_error bus_error = SD_BUS_ERROR_NULL;
         Manager *manager = ASSERT_PTR(userdata);
         int r;
@@ -1306,6 +1276,14 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                         return r;
         }
 
+        r = mac_selinux_access_check_varlink_context_init(link, &selinux_context);
+        selinux_context_initialized = r >= 0;
+        if (r < 0) {
+                r = log_selinux_enforcing_errno(r, "Failed to initialize SELinux context: %m");
+                if (r < 0)
+                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+        }
+
         Unit *first = NULL;
         STRV_FOREACH(name, p.names) {
                 Unit *u;
@@ -1314,9 +1292,11 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
                 if (r < 0)
                         return r;
 
-                r = mac_selinux_unit_access_check_varlink(u, link, job_type_to_access_method(p.job_type));
-                if (r < 0)
-                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+                if (selinux_context_initialized) {
+                        r = mac_selinux_unit_access_check_varlink_full(&selinux_context, u, job_type_to_access_method(p.job_type));
+                        if (r < 0)
+                                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+                }
 
                 /* Reject an occupied unit subscription before enqueuing jobs. */
                 if (p.notify_unit_changes > 0 && u->varlink_unit_change)
@@ -1682,6 +1662,92 @@ int vl_method_set_unit_properties(sd_varlink *link, sd_json_variant *parameters,
 
                 unit->markers = unit_normalize_markers((unit->markers & ~p.markers_mask), p.markers);
         }
+
+        return sd_varlink_reply(link, /* parameters= */ NULL);
+}
+
+static JSON_DISPATCH_ENUM_DEFINE(dispatch_kill_whom, KillWhom, kill_whom_from_string);
+
+typedef struct UnitKillParameters {
+        const char *name;
+        KillWhom whom;
+        int signo;
+        const char *subgroup;
+        bool value_set;
+        int value;
+} UnitKillParameters;
+
+static DEFINE_VARLINK_DISPATCH_SETTABLE(value, UnitKillParameters, sd_json_dispatch_int);
+
+int vl_method_kill_unit(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "name",     SD_JSON_VARIANT_STRING,        json_dispatch_const_unit_name,  offsetof(UnitKillParameters, name),     SD_JSON_MANDATORY },
+                { "whom",     SD_JSON_VARIANT_STRING,        dispatch_kill_whom,             offsetof(UnitKillParameters, whom),     SD_JSON_NULLABLE  },
+                { "signal",   SD_JSON_VARIANT_INTEGER,       sd_json_dispatch_signal,        offsetof(UnitKillParameters, signo),    SD_JSON_MANDATORY },
+                { "subgroup", SD_JSON_VARIANT_STRING,        sd_json_dispatch_const_string,  offsetof(UnitKillParameters, subgroup), SD_JSON_NULLABLE  },
+                { "value",    _SD_JSON_VARIANT_TYPE_INVALID, varlink_dispatch_settable_value, 0,                                     SD_JSON_NULLABLE  },
+                {}
+        };
+
+        _cleanup_(sd_bus_error_free) sd_bus_error bus_error = SD_BUS_ERROR_NULL;
+        UnitKillParameters p = {
+                .whom = _KILL_WHOM_INVALID,
+        };
+        Manager *manager = ASSERT_PTR(userdata);
+        Unit *unit;
+        int code = SI_USER, r;
+
+        assert(link);
+        assert(parameters);
+
+        r = sd_varlink_dispatch(link, parameters, dispatch_table, &p);
+        if (r != 0)
+                return r;
+
+        if (p.whom < 0)
+                p.whom = p.subgroup ? KILL_CGROUP : KILL_ALL;
+
+        if (p.subgroup) {
+                if (!path_is_normalized(p.subgroup))
+                        return sd_varlink_error_invalid_parameter_name(link, "subgroup");
+                if (!IN_SET(p.whom, KILL_CGROUP, KILL_CGROUP_FAIL))
+                        return sd_varlink_error_invalid_parameter_name(link, "subgroup");
+        }
+
+        if (p.value_set) {
+                /* Queued signals are never sent via the cgroup, see unit_kill() */
+                if (IN_SET(p.whom, KILL_CGROUP, KILL_CGROUP_FAIL))
+                        return sd_varlink_error_invalid_parameter_name(link, "value");
+                if (p.signo < SIGRTMIN || p.signo > SIGRTMAX)
+                        return sd_varlink_error_invalid_parameter_name(link, "value");
+
+                code = SI_QUEUE;
+        }
+
+        /* Like KillUnit() on D-Bus, don't load the unit or insist on it being loaded: processes of a unit
+         * can be killed even if its unit file is gone. */
+        unit = manager_get_unit(manager, p.name);
+        if (!unit)
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_NO_SUCH_UNIT, /* parameters= */ NULL);
+
+        r = mac_selinux_unit_access_check_varlink(unit, link, "stop");
+        if (r < 0)
+                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+
+        const UnitPolkitDetails details = {
+                .unit = unit,
+                .verb = p.subgroup ? "kill-subgroup" : "kill",
+                .message = p.subgroup ?
+                        N_("Authentication is required to send a UNIX signal to the processes of subgroup of '$(unit)'.") :
+                        N_("Authentication is required to send a UNIX signal to the processes of '$(unit)'."),
+        };
+        r = varlink_verify_manage_units_async(link, manager, &details);
+        if (r <= 0)
+                return r;
+
+        r = unit_kill(unit, p.whom, p.subgroup, p.signo, code, p.value, &bus_error);
+        if (r < 0)
+                return varlink_reply_bus_error(link, r, &bus_error);
 
         return sd_varlink_reply(link, /* parameters= */ NULL);
 }

@@ -17,6 +17,7 @@ int rmdir_parents(const char *path, const char *stop);
 
 int rename_noreplace(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 
+int readlinkat_append(int fd, const char *p, char **buf, size_t *len);
 int readlinkat_malloc(int fd, const char *p, char **ret);
 static inline int readlink_malloc(const char *p, char **ret) {
         return readlinkat_malloc(AT_FDCWD, p, ret);
@@ -114,6 +115,7 @@ typedef enum XOpenFlags {
         XO_TRIGGER_AUTOMOUNT = 1 << 6, /* Trigger automounts via open_tree(). Requires O_PATH. */
         XO_AUTO_RW_RO        = 1 << 7, /* Open in O_RDWR mode if possible, O_RDONLY if not */
         XO_EMPTY_PATH        = 1 << 8, /* Reopen dir_fd if the path is NULL or empty, like AT_EMPTY_PATH */
+        XO_REGULAR_FS        = 1 << 9, /* Fail with -EMEDIUMTYPE if the inode is on a kernel API or pseudo filesystem */
 } XOpenFlags;
 
 int open_mkdir_at_full_label(int dirfd, const char *path, int flags, XOpenFlags xopen_flags, mode_t mode, LabelContext *label_context);
@@ -128,6 +130,8 @@ static inline int open_mkdir(const char *path, int flags, mode_t mode) {
 }
 
 int openat_report_new(int dirfd, const char *pathname, int flags, mode_t mode, bool *ret_newly_created);
+
+int openat2_harder(int dir_fd, const char *path, const struct open_how *how);
 
 int xopenat_full_label(int dir_fd, const char *path, int open_flags, XOpenFlags xopen_flags, mode_t mode, LabelContext *label_context);
 static inline int xopenat_full(int dir_fd, const char *path, int open_flags, XOpenFlags xopen_flags, mode_t mode) {

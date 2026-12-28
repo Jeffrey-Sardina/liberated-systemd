@@ -35,6 +35,7 @@ typedef struct Context {
         char *transfer_source;
 
         /* Loaded state: */
+        int root_fd; /* -EBADF until the target is opened, XAT_FDROOT when operating on the host */
         LoopDevice *loop_device;
         char *mounted_dir;
 
@@ -45,6 +46,7 @@ typedef struct Context {
 
         Transfer **disabled_transfers;
         size_t n_disabled_transfers;
+        bool missing_transfers; /* Definition lookup completed but found no applicable transfers */
 
         Hashmap *features; /* Defined features, keyed by ID */
 
@@ -68,6 +70,9 @@ typedef struct Context {
         int installdb_fd;
 
         TargetIdentifier target_identifier;
+
+        sd_varlink *link; /* If set, progress notifications are sent to this Varlink connection */
+        unsigned iteration; /* The current update iteration (1-based), reported in progress notifications */
 } Context;
 
 void context_done(Context *c);

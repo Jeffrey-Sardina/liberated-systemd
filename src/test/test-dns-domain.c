@@ -379,7 +379,45 @@ TEST(dns_name_endswith) {
         test_dns_name_endswith_one("x.y.z", "waldo", /* ret= */ false);
         test_dns_name_endswith_one("x.y.z.u.v.w", "y.z", /* ret= */ false);
         test_dns_name_endswith_one("x.y.z.u.v.w", "u.v.w", /* ret= */ true);
+        test_dns_name_endswith_one("u.v.u.v.w", "u.v.w", /* ret= */ true);
+        test_dns_name_endswith_one("x.y.", "X.Y", /* ret= */ true);
+        test_dns_name_endswith_one("\\120.y", "x.y", /* ret= */ true);
+        test_dns_name_endswith_one("a\\.b", "b", /* ret= */ false);
+        test_dns_name_endswith_one("c.a\\.b", "a\\.b", /* ret= */ true);
         test_dns_name_endswith_one("x.y\001.z", "waldo", -EINVAL);
+        test_dns_name_endswith_one("x.y", "y\001", -EINVAL);
+}
+
+static void test_dns_name_endswith_strict_one(const char *a, const char *b, int ret) {
+        ASSERT_EQ(dns_name_endswith_strict(a, b), ret);
+}
+
+TEST(dns_name_endswith_strict) {
+        test_dns_name_endswith_strict_one("", "", /* ret= */ false);
+        test_dns_name_endswith_strict_one("", "xxx", /* ret= */ false);
+        test_dns_name_endswith_strict_one("xxx", "", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x", "x", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x", "X", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x", "y", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y", "y", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x.y", "Y", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x.y", "x", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y", "x.y", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y.", "X.Y", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y.z", "Z", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x.y.z", "y.Z", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x.y.z", "x.y.Z", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y.z", "waldo", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y.z.u.v.w", "y.z", /* ret= */ false);
+        test_dns_name_endswith_strict_one("x.y.z.u.v.w", "u.v.w", /* ret= */ true);
+        test_dns_name_endswith_strict_one("u.v.u.v.w", "u.v.w", /* ret= */ true);
+        test_dns_name_endswith_strict_one("\\120.y", "x.y", /* ret= */ false);
+        test_dns_name_endswith_strict_one("z.\\120.y", "x.y", /* ret= */ true);
+        test_dns_name_endswith_strict_one("a\\.b", "b", /* ret= */ false);
+        test_dns_name_endswith_strict_one("a\\.b", "a\\.b", /* ret= */ false);
+        test_dns_name_endswith_strict_one("c.a\\.b", "a\\.b", /* ret= */ true);
+        test_dns_name_endswith_strict_one("x.y\001.z", "waldo", -EINVAL);
+        test_dns_name_endswith_strict_one("x.y", "y\001", -EINVAL);
 }
 
 static void test_dns_name_startswith_one(const char *a, const char *b, int ret) {
@@ -546,6 +584,10 @@ TEST(dns_srv_type_is_valid) {
         ASSERT_TRUE(dns_srv_type_is_valid("_w._udp"));
         ASSERT_TRUE(dns_srv_type_is_valid("_a800._tcp"));
         ASSERT_TRUE(dns_srv_type_is_valid("_a-800._tcp"));
+        ASSERT_TRUE(dns_srv_type_is_valid("_9pfs._tcp"));
+        ASSERT_TRUE(dns_srv_type_is_valid("_800a._tcp"));
+        ASSERT_TRUE(dns_srv_type_is_valid("_9-pfs._tcp"));
+        ASSERT_TRUE(dns_srv_type_is_valid("_androidtvremote2._tcp"));
 
         ASSERT_FALSE(dns_srv_type_is_valid(/* name= */ NULL));
         ASSERT_FALSE(dns_srv_type_is_valid(""));
@@ -559,6 +601,13 @@ TEST(dns_srv_type_is_valid) {
         ASSERT_FALSE(dns_srv_type_is_valid("_800._tcp"));
         ASSERT_FALSE(dns_srv_type_is_valid("_-800._tcp"));
         ASSERT_FALSE(dns_srv_type_is_valid("_-foo._tcp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_-9pfs._tcp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_-._tcp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_0._tcp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_12345._udp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_1-2._udp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_foo-._tcp"));
+        ASSERT_FALSE(dns_srv_type_is_valid("_foo--bar._tcp"));
         ASSERT_FALSE(dns_srv_type_is_valid("_piep._foo._udp"));
 }
 
@@ -568,6 +617,10 @@ TEST(dnssd_srv_type_is_valid) {
         ASSERT_TRUE(dnssd_srv_type_is_valid("_w._udp"));
         ASSERT_TRUE(dnssd_srv_type_is_valid("_a800._tcp"));
         ASSERT_TRUE(dnssd_srv_type_is_valid("_a-800._tcp"));
+        ASSERT_TRUE(dnssd_srv_type_is_valid("_9pfs._tcp"));
+        ASSERT_TRUE(dnssd_srv_type_is_valid("_800a._tcp"));
+        ASSERT_TRUE(dnssd_srv_type_is_valid("_9-pfs._tcp"));
+        ASSERT_TRUE(dnssd_srv_type_is_valid("_androidtvremote2._tcp"));
 
         ASSERT_FALSE(dnssd_srv_type_is_valid(/* name= */ NULL));
         ASSERT_FALSE(dnssd_srv_type_is_valid(""));
@@ -581,8 +634,32 @@ TEST(dnssd_srv_type_is_valid) {
         ASSERT_FALSE(dnssd_srv_type_is_valid("_800._tcp"));
         ASSERT_FALSE(dnssd_srv_type_is_valid("_-800._tcp"));
         ASSERT_FALSE(dnssd_srv_type_is_valid("_-foo._tcp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_-9pfs._tcp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_-._tcp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_0._tcp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_12345._udp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_1-2._udp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_foo-._tcp"));
+        ASSERT_FALSE(dnssd_srv_type_is_valid("_foo--bar._tcp"));
         ASSERT_FALSE(dnssd_srv_type_is_valid("_piep._foo._udp"));
         ASSERT_FALSE(dnssd_srv_type_is_valid("_foo._unknown"));
+}
+
+TEST(dnssd_srv_type_is_valid_full) {
+        ASSERT_TRUE(dnssd_srv_type_is_valid_full("_http._tcp", /* strict= */ true));
+        ASSERT_TRUE(dnssd_srv_type_is_valid_full("_9pfs._tcp", /* strict= */ true));
+        ASSERT_TRUE(dnssd_srv_type_is_valid_full("_abcdefghijklmno._udp", /* strict= */ true));
+
+        /* Service names longer than 15 characters are refused only in strict mode. */
+        ASSERT_TRUE(dnssd_srv_type_is_valid_full("_abcdefghijklmnop._tcp", /* strict= */ false));
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full("_abcdefghijklmnop._tcp", /* strict= */ true));
+        ASSERT_TRUE(dnssd_srv_type_is_valid_full("_androidtvremote2._tcp", /* strict= */ false));
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full("_androidtvremote2._tcp", /* strict= */ true));
+
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full(/* name= */ NULL, /* strict= */ true));
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full("_http", /* strict= */ true));
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full("_http._sctp", /* strict= */ true));
+        ASSERT_FALSE(dnssd_srv_type_is_valid_full("_foo-._tcp", /* strict= */ true));
 }
 
 static void test_dns_service_join_one(const char *a, const char *b, const char *c, int r, const char *d) {
@@ -647,7 +724,7 @@ TEST(dns_service_split) {
         test_dns_service_split_one("_foo._bar", NULL, "_foo._bar", ".", 0);
         test_dns_service_split_one("_meh._foo._bar", "_meh", "_foo._bar", ".", 0);
         test_dns_service_split_one("Wuff\\032Wuff._foo._bar.waldo.com", "Wuff Wuff", "_foo._bar", "waldo.com", 0);
-        test_dns_service_split_one("_Q._Q-------------------------------------------------------------", NULL, "_Q._Q-------------------------------------------------------------", ".", 0);
+        test_dns_service_split_one("_Q._Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-QQ", NULL, "_Q._Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-Q-QQ", ".", 0);
 }
 
 static void test_dns_name_change_suffix_one(const char *name, const char *old_suffix, const char *new_suffix, int r, const char *result) {

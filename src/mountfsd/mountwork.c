@@ -1032,8 +1032,9 @@ static int open_tree_try_drop_idmap_harder(sd_varlink *link, int directory_fd, c
         if (pipe2(errno_pipe_fd, O_CLOEXEC) < 0)
                 return log_debug_errno(errno, "Failed to create pipe: %m");
 
-        if (socketpair(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0, mount_fd_socket) < 0)
-                return log_debug_errno(errno, "Failed to create socket pair: %m");
+        r = xsocketpair_full(AF_UNIX, SOCK_DGRAM, /* protocol= */ 0, XSOCKET_ACCEPT_FD, mount_fd_socket);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to create socket pair: %m");
 
         _cleanup_(pidref_done) PidRef child = PIDREF_NULL;
         r = namespace_fork(
@@ -1386,11 +1387,19 @@ static int vl_method_make_directory(
         if (r < 0)
                 return log_debug_errno(r, "Failed to get client UID: %m");
 
-        struct stat parent_stat;
-        if (fstat(parent_fd, &parent_stat) < 0)
-                return log_debug_errno(errno, "Failed to fstat parent directory fd: %m");
+        struct statx parent_stx;
+        r = xstatx_full(parent_fd,
+                        /* path= */ NULL,
+                        AT_EMPTY_PATH,
+                        /* xstatx_flags= */ XSTATX_MNT_ID_BEST,
+                        /* mandatory_mask= */ STATX_TYPE|STATX_UID,
+                        /* optional_mask= */ 0,
+                        /* mandatory_attributes= */ 0,
+                        &parent_stx);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to statx() parent directory fd: %m");
 
-        r = stat_verify_directory(&parent_stat);
+        r = statx_verify_directory(&parent_stx);
         if (r < 0)
                 return r;
 
@@ -1411,7 +1420,7 @@ static int vl_method_make_directory(
 
         const char *polkit_action;
         PolkitFlags polkit_flags;
-        if (parent_stat.st_uid != peer_uid) {
+        if (parent_stx.stx_uid != peer_uid) {
                 polkit_action = "io.systemd.mount-file-system.make-directory-untrusted";
                 polkit_flags = 0;
         } else {
@@ -1439,6 +1448,28 @@ static int vl_method_make_directory(
         _cleanup_close_ int fd = open_mkdir_at(parent_fd, t, /* flags= */ 0, p.mode);
         if (fd < 0)
                 return fd;
+
+        struct statx new_stx;
+        r = xstatx_full(fd,
+                        /* path= */ NULL,
+                        AT_EMPTY_PATH,
+                        /* xstatx_flags= */ XSTATX_MNT_ID_BEST,
+                        /* mandatory_mask= */ 0,
+                        /* optional_mask= */ 0,
+                        /* mandatory_attributes= */ 0,
+                        &new_stx);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to statx() new directory fd: %m");
+                goto fail;
+        }
+
+        r = statx_mount_same(&parent_stx, &new_stx);
+        if (r < 0)
+                goto fail;
+        if (r == 0) {
+                r = log_debug_errno(SYNTHETIC_ERRNO(EXDEV), "Child is on different mount than parent, refusing.");
+                goto fail;
+        }
 
         r = RET_NERRNO(fchmod(fd, p.mode)); /* Set mode explicitly, as paranoia regarding umask games */
         if (r < 0)
@@ -1562,9 +1593,11 @@ static int run(int argc, char *argv[]) {
         if (r < 0)
                 return log_error_errno(r, "Failed to enable exit-on-idle mode: %m");
 
+        /* This is state passed to us by our manager rather than a debugging knob, hence use getenv() rather
+         * than secure_getenv() here. */
         r = getenv_bool("MOUNTFS_FIXED_WORKER");
         if (r < 0)
-                return log_error_errno(r, "Failed to parse MOUNTFSD_FIXED_WORKER: %m");
+                return log_error_errno(r, "Failed to parse $MOUNTFS_FIXED_WORKER: %m");
         listen_idle_usec = r ? USEC_INFINITY : LISTEN_IDLE_USEC;
 
         r = pidref_set_parent(&parent);

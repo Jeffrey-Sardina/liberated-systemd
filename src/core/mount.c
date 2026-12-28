@@ -3,7 +3,6 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/socket.h>
 
 #include "sd-messages.h"
 
@@ -12,6 +11,7 @@
 #include "dbus-mount.h"
 #include "dbus-unit.h"
 #include "device.h"
+#include "env-util.h"
 #include "errno-util.h"
 #include "exec-credential.h"
 #include "exit-status.h"
@@ -610,11 +610,7 @@ static int mount_add_extras(Mount *m) {
         path_simplify(m->where);
 
         if (!u->description) {
-                _cleanup_free_ char *w = mount_get_where_escaped(m);
-                if (!w)
-                        return log_oom();
-
-                r = unit_set_description(u, w);
+                r = unit_set_description_escaped(u, m->where);
                 if (r < 0)
                         return r;
         }
@@ -638,11 +634,11 @@ static int mount_add_extras(Mount *m) {
         return 0;
 }
 
-static void mount_load_root_mount(Unit *u) {
+static int mount_load_root_mount(Unit *u) {
         Mount *m = ASSERT_PTR(MOUNT(u));
 
         if (!unit_has_name(u, SPECIAL_ROOT_MOUNT))
-                return;
+                return 0;
 
         u->perpetual = true;
         u->default_dependencies = false;
@@ -652,7 +648,9 @@ static void mount_load_root_mount(Unit *u) {
         m->exec_context.std_input = EXEC_INPUT_NULL;
 
         if (!u->description)
-                u->description = strdup("Root Mount");
+                return unit_set_description(u, "Root Mount");
+
+        return 0;
 }
 
 static int mount_load(Unit *u) {
@@ -661,7 +659,9 @@ static int mount_load(Unit *u) {
 
         assert(u->load_state == UNIT_STUB);
 
-        mount_load_root_mount(u);
+        r = mount_load_root_mount(u);
+        if (r < 0)
+                return r;
 
         bool from_kernel = m->from_proc_self_mountinfo || u->perpetual;
 
@@ -1079,6 +1079,7 @@ static int mount_apply_graceful_options(Mount *m, const MountParameters *p, char
                 return 0;
         }
 
+        size_t len = SIZE_MAX;
         STRV_FOREACH(o, graceful) {
                 _cleanup_free_ char *k = NULL, *v = NULL;
 
@@ -1101,7 +1102,7 @@ static int mount_apply_graceful_options(Mount *m, const MountParameters *p, char
                 else {
                         log_unit_debug(UNIT(m), "x-systemd.graceful-option=%s specified and supported, appending to mount option string.", *o);
 
-                        if (!strextend_with_separator(&filtered, ",", *o))
+                        if (!strextend_full(&filtered, &len, ",", *o))
                                 return -ENOMEM;
                 }
         }
@@ -1983,16 +1984,16 @@ static void mount_shutdown(Manager *m) {
 
 static void mount_handoff_timestamp(
                 Unit *u,
-                const struct ucred *ucred,
+                PidRef *pidref,
                 const dual_timestamp *ts) {
 
         Mount *m = ASSERT_PTR(MOUNT(u));
 
-        assert(ucred);
+        assert(pidref_is_set(pidref));
         assert(ts);
 
-        if (m->control_pid.pid == ucred->pid && m->control_command) {
-                exec_status_handoff(&m->control_command->exec_status, ucred, ts);
+        if (pidref_equal(&m->control_pid, pidref) && m->control_command) {
+                exec_status_handoff(&m->control_command->exec_status, pidref, ts);
                 unit_add_to_dbus_queue(u);
         }
 }
@@ -2121,14 +2122,12 @@ static void mount_enumerate(Manager *m) {
                 }
 
                 /* Let users override the default (5 in 1s), as it stalls the boot sequence on busy systems. */
-                const char *e = secure_getenv("SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_INTERVAL_SEC");
-                if (e) {
-                        r = parse_sec(e, &mount_rate_limit_interval);
-                        if (r < 0)
-                                log_debug_errno(r, "Invalid value in $SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_INTERVAL_SEC, ignoring: %s", e);
-                }
+                r = secure_getenv_usec("SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_INTERVAL_SEC",
+                                       &mount_rate_limit_interval);
+                if (r < 0 && r != -ENXIO)
+                        log_debug_errno(r, "Invalid value in $SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_INTERVAL_SEC, ignoring: %m");
 
-                e = secure_getenv("SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST");
+                const char *e = secure_getenv("SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST");
                 if (e) {
                         r = safe_atou(e, &mount_rate_limit_burst);
                         if (r < 0)

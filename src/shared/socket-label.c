@@ -3,7 +3,6 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
-#include "errno-util.h"
 #include "fd-util.h"
 #include "fs-util.h"
 #include "log.h"
@@ -64,9 +63,36 @@ int socket_set_xattrs(int fd, const char *path, char **xattrs) {
         return c;
 }
 
+int socket_bind_unix_path_label(int fd, const char *path, mode_t directory_mode, mode_t socket_mode) {
+        int r;
+
+        assert(fd >= 0);
+        assert(path);
+
+        (void) mkdir_parents_label(path, directory_mode);
+
+        /* bind_unix_path() puts a /proc/self/fd/ path into sun_path if the path doesn't fit into sun_path.
+         * mac_selinux_bind() looks up the SELinux label by the path in sun_path, so it would use the label
+         * of the /proc/self/fd/ path. Hence we look up the label by the real path ourselves. */
+        r = mac_selinux_create_file_prepare(path, S_IFSOCK, /* label_context= */ NULL);
+        if (r < 0)
+                return r;
+
+        WITH_UMASK(~socket_mode) {
+                r = bind_unix_path(fd, AT_FDCWD, path);
+                if (r == -EADDRINUSE && unlink(path) >= 0)
+                        r = bind_unix_path(fd, AT_FDCWD, path);
+        }
+
+        mac_selinux_create_file_clear();
+
+        return r;
+}
+
 int socket_address_listen(
                 const SocketAddress *a,
                 int flags,
+                XSocketFlags xsocket_flags,
                 int backlog,
                 SocketAddressBindIPv6Only only,
                 const char *bind_to_device,
@@ -99,7 +125,7 @@ int socket_address_listen(
                         return r;
         }
 
-        fd = RET_NERRNO(socket(socket_address_family(a), a->type | flags | SOCK_CLOEXEC, a->protocol));
+        fd = xsocket_full(socket_address_family(a), a->type | flags, a->protocol, xsocket_flags);
 
         if (selinux_label)
                 mac_selinux_create_socket_clear();
@@ -153,23 +179,9 @@ int socket_address_listen(
 
         p = socket_address_get_path(a);
         if (p) {
-                /* Create parents */
-                (void) mkdir_parents_label(p, directory_mode);
-
-                /* Enforce the right access mode for the socket */
-                WITH_UMASK(~socket_mode) {
-                        r = mac_selinux_bind(fd, &a->sockaddr.sa, a->size);
-                        if (r == -EADDRINUSE) {
-                                /* Unlink and try again */
-
-                                if (unlink(p) < 0)
-                                        return r; /* didn't work, return original error */
-
-                                r = mac_selinux_bind(fd, &a->sockaddr.sa, a->size);
-                        }
-                        if (r < 0)
-                                return r;
-                }
+                r = socket_bind_unix_path_label(fd, p, directory_mode, socket_mode);
+                if (r < 0)
+                        return r;
 
                 if (smack_label) {
                         r = mac_smack_apply(p, SMACK_ATTR_ACCESS, smack_label);

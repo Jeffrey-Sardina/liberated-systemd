@@ -42,6 +42,7 @@
 #include "format-table.h"
 #include "format-util.h"
 #include "fs-util.h"
+#include "fstab-util.h"
 #include "glyph-util.h"
 #include "gpt.h"
 #include "hexdecoct.h"
@@ -2832,6 +2833,8 @@ static int config_parse_mountpoint(
 
         if (isempty(rvalue)) {
                 partition_mountpoint_free_many(p->mountpoints, p->n_mountpoints);
+                p->mountpoints = NULL;
+                p->n_mountpoints = 0;
                 return 0;
         }
 
@@ -3272,9 +3275,11 @@ static int context_notify(
                 if (r < 0)
                         log_debug_errno(r, "Failed to send varlink notify progress notification, ignoring: %m");
 
-                r = sd_varlink_flush(c->link);
+                /* Write out the notification right-away, since we run synchronously inside the method
+                 * handler, but without letting a client that doesn't read stall us. */
+                r = varlink_process_nonblocking(c->link);
                 if (r < 0)
-                        log_debug_errno(r, "Failed to flush varlink notify progress notification, ignoring: %m");
+                        log_debug_errno(r, "Failed to write varlink notify progress notification, ignoring: %m");
         }
 
         return 0;
@@ -11152,15 +11157,39 @@ static int context_fstab(Context *context) {
                 FOREACH_ARRAY(mountpoint, p->mountpoints, p->n_mountpoints) {
                         _cleanup_free_ char *options = NULL;
 
+                        /* Always use the same mount flags for /tmp/ and /var/tmp/, regardless of the type of
+                         * the partition that backs them (which might be a btrfs subvolume of the root
+                         * partition, for example) */
+                        PartitionDesignator d = PATH_IN_SET(mountpoint->where, "/tmp", "/var/tmp") ?
+                                PARTITION_TMP : p->type.designator;
+
                         r = partition_pick_mount_options(
-                                        p->type.designator,
+                                        d,
                                         p->format,
                                         /* rw= */ true,
                                         /* discard= */ false,
                                         &options,
                                         /* ret_ms_flags= */ NULL);
                         if (r < 0)
-                                return r;
+                                return log_error_errno(r, "Failed to determine mount options: %m");
+
+                        /* If the user picked a different atime mode, then drop ours, so that we don't write
+                         * out conflicting options */
+                        if (fstab_test_option(mountpoint->options, "noatime\0" "relatime\0" "nostrictatime\0")) {
+                                _cleanup_free_ char *filtered = NULL;
+
+                                r = fstab_filter_options(
+                                                options,
+                                                "strictatime\0",
+                                                /* ret_namefound= */ NULL,
+                                                /* ret_value= */ NULL,
+                                                /* ret_values= */ NULL,
+                                                &filtered);
+                                if (r < 0)
+                                        return log_error_errno(r, "Failed to filter mount options: %m");
+
+                                free_and_replace(options, filtered);
+                        }
 
                         if (!strextend_with_separator(&options, ",", mountpoint->options))
                                 return log_oom();
@@ -12838,7 +12867,7 @@ static int find_root(Context *context) {
                 return 0;
         }
 
-        return log_error_errno(SYNTHETIC_ERRNO(ENODEV), "Failed to discover root block device.");
+        return log_notice_errno(SYNTHETIC_ERRNO(ENODEV), "Failed to discover root block device, not repartitioning.");
 }
 
 static int resize_pt(int fd, uint64_t sector_size) {

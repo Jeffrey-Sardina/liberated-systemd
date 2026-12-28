@@ -364,6 +364,67 @@ TEST(strextend_with_separator) {
         ASSERT_STREQ(str, "start,,1,234;more;5;678;xxxx;yyy");
 }
 
+static void test_strextend_invalid_length(char *s, size_t len) {
+        ASSERT_SIGNAL(strextend_full(&s, &len, /* separator= */ NULL, "!"), SIGABRT);
+        ASSERT_SIGNAL(strextendn_full(&s, &len, "!", 1), SIGABRT);
+        ASSERT_SIGNAL(strextendf_full(&s, &len, /* separator= */ NULL, "%u", 1u), SIGABRT);
+}
+
+TEST(strextend_full) {
+        _cleanup_free_ char *s = NULL;
+        size_t len = 0;
+
+        ASSERT_NOT_NULL(strextend_full(&s, &len, ":", ""));
+        ASSERT_EQ(len, 0U);
+        ASSERT_STREQ(s, "");
+
+        ASSERT_NOT_NULL(strextend_full(&s, &len, "::", "one", POINTER_MAX, "", "two"));
+        ASSERT_STREQ(s, "one::::two");
+        ASSERT_EQ(len, strlen(s));
+
+        char *end = ASSERT_NOT_NULL(strextend_full(&s, &len, ",", "three"));
+        ASSERT_STREQ(s, "one::::two,three");
+        ASSERT_EQ(len, strlen(s));
+        ASSERT_PTR_EQ(end, s + len);
+
+        len = SIZE_MAX;
+        ASSERT_NOT_NULL(strextend_full(&s, &len, NULL, "!"));
+        ASSERT_STREQ(s, "one::::two,three!");
+        ASSERT_EQ(len, strlen(s));
+
+        ASSERT_NOT_NULL(strextendn_full(&s, &len, "abcde", 3));
+        ASSERT_NOT_NULL(strextendn_full(&s, &len, "x\0y", 3));
+        ASSERT_OK(strextendf_full(&s, &len, " ", "%s=%u", "n", 42u));
+        ASSERT_STREQ(s, "one::::two,three!abcx n=42");
+        ASSERT_EQ(len, strlen(s));
+
+        test_strextend_invalid_length(s, len - 1);
+        test_strextend_invalid_length(/* s= */ NULL, 1);
+}
+
+TEST(strextendf_full) {
+        _cleanup_free_ char *s = ASSERT_NOT_NULL(strdup("prefix"));
+        _cleanup_free_ char *word = ASSERT_NOT_NULL(strrep("abc", 100));
+        size_t len = SIZE_MAX;
+
+        ASSERT_OK(strextendf_full(&s, &len, "::", "%s-%u", word, 42u));
+        ASSERT_EQ(len, strlen(s));
+        ASSERT_STREQ(s, strjoina("prefix::", word, "-42"));
+
+        ASSERT_OK(strextendf_full(&s, &len, "/", "tail%cignored", '\0'));
+        ASSERT_EQ(len, strlen(s));
+        ASSERT_OK(strextendf_full(&s, &len, " ", "%s", "end"));
+        ASSERT_STREQ(s, strjoina("prefix::", word, "-42/tail end"));
+        ASSERT_EQ(len, strlen(s));
+
+        /* Make the separator alone exceed the available space by one byte, regardless of allocator rounding. */
+        const char *separator = strrepa("-", MALLOC_SIZEOF_SAFE(s) - len + 1);
+        const char *expected = strjoina(s, separator, "42");
+        ASSERT_OK(strextendf_full(&s, &len, separator, "%u", 42u));
+        ASSERT_STREQ(s, expected);
+        ASSERT_EQ(len, strlen(expected));
+}
+
 TEST(strrep) {
         _cleanup_free_ char *one = NULL, *three = NULL, *zero = NULL;
         char *onea, *threea;
@@ -1654,7 +1715,7 @@ TEST(str_common_prefix) {
 }
 
 TEST(string_is_safe) {
-        /* NULL is always rejected, regardless of flags. */
+        /* NULL is rejected unless STRING_ALLOW_NULL is set. */
         ASSERT_FALSE(string_is_safe(NULL, /* flags= */ 0));
         ASSERT_FALSE(string_is_safe(NULL, STRING_ALLOW_EMPTY));
         ASSERT_FALSE(string_is_safe(NULL, STRING_ASCII));
@@ -1690,6 +1751,17 @@ TEST(string_is_safe) {
         ASSERT_TRUE(string_is_safe("x", STRING_ALLOW_EMPTY));
         ASSERT_TRUE(string_is_safe("hello", STRING_ALLOW_EMPTY));
         ASSERT_FALSE(string_is_safe(NULL, STRING_ALLOW_EMPTY));
+
+        /* STRING_ALLOW_NULL: NULL accepted, empty string still rejected unless STRING_ALLOW_EMPTY is set too,
+         * all other checks still apply to non-NULL strings. */
+        ASSERT_TRUE(string_is_safe(NULL, STRING_ALLOW_NULL));
+        ASSERT_TRUE(string_is_safe(NULL, STRING_ALLOW_NULL|STRING_ALLOW_EMPTY));
+        ASSERT_TRUE(string_is_safe(NULL, STRING_ALLOW_NULL|STRING_FILENAME));
+        ASSERT_TRUE(string_is_safe("hello", STRING_ALLOW_NULL));
+        ASSERT_TRUE(string_is_safe("", STRING_ALLOW_NULL|STRING_ALLOW_EMPTY));
+        ASSERT_FALSE(string_is_safe("", STRING_ALLOW_NULL));
+        ASSERT_FALSE(string_is_safe("a\nb", STRING_ALLOW_NULL));
+        ASSERT_FALSE(string_is_safe("a\\b", STRING_ALLOW_NULL));
 
         /* STRING_ASCII: high bytes rejected, low ASCII accepted, control chars still rejected.
          * Empty is still rejected by default; backslashes/quotes/globs still rejected by default. */

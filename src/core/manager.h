@@ -183,6 +183,13 @@ typedef struct UnitDefaults {
         struct rlimit *rlimit[_RLIMIT_MAX];
 } UnitDefaults;
 
+/* A JobRemoved signal that can't go out on the API bus yet, see bus_job_send_removed_signal(). */
+typedef struct HeldJobRemoved {
+        uint32_t id;
+        char *unit;
+        JobResult result;
+} HeldJobRemoved;
+
 typedef struct Manager {
         /* Note that the set of units we know of is allowed to be
          * inconsistent. However the subset of it that is loaded may
@@ -349,6 +356,12 @@ typedef struct Manager {
          * connection is torn down. */
         bool api_bus_ready;
 
+        /* JobRemoved signals that have to wait until the API bus is set up, since before that we neither
+         * own our name on it nor track anybody on it, see api_bus_instance_id_reply(). Their jobs are gone
+         * already, so we keep what we need to build the signal, which also lets us serialize them. */
+        HeldJobRemoved *held_job_removed;
+        size_t n_held_job_removed;
+
         /* The bus id of API bus acquired through org.freedesktop.DBus.GetId, which before deserializing
          * subscriptions we'd use to verify the bus is still the same instance as before. */
         sd_id128_t bus_id, deserialized_bus_id;
@@ -376,7 +389,6 @@ typedef struct Manager {
         char *cgroup_root;
         CGroupMask cgroup_supported;
 
-        /* Notifications from cgroups, when the unified hierarchy is used is done via inotify. */
         int cgroup_inotify_fd;
         sd_event_source *cgroup_inotify_event_source;
 
@@ -501,8 +513,6 @@ typedef struct Manager {
         unsigned notifygen;
 
         sd_varlink_server *varlink_server;
-        /* Varlink clients streaming a job, by job id, carried across a reload since connections can't be serialized */
-        Hashmap *stashed_varlink_job_clients;
         /* When we're a system manager, this object manages the subscription from systemd-oomd to PID1 that's
          * used to report changes in ManagedOOM settings (systemd server - oomd client). When
          * we're a user manager, this object manages the client connection from the user manager to
@@ -510,6 +520,11 @@ typedef struct Manager {
         sd_varlink *managed_oom_varlink;
 
         sd_varlink_server *metrics_varlink_server;
+
+        /* Whether the connections of the two servers above have been serialized successfully, and hence
+         * shall be closed on reload, see manager_varlink_close_connections() */
+        bool varlink_connections_serialized;
+        bool metrics_varlink_connections_serialized;
 
         /* Reference to RestrictFileSystems= BPF program */
         struct restrict_fs_bpf *restrict_fs;
@@ -547,6 +562,9 @@ typedef struct Manager {
         /* Pin the systemd-executor binary, so that it never changes until re-exec, ensuring we don't have
          * serialization/deserialization compatibility issues during upgrades. */
         int executor_fd;
+
+        /* Worker processes that close file descriptors for us, see asynchronous_close() */
+        AsyncPool *async_pool;
 
         unsigned soft_reboots_count;
 

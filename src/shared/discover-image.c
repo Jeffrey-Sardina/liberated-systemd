@@ -1948,7 +1948,7 @@ int image_path_lock(
                 return -EINVAL;
         }
 
-        if (getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
+        if (secure_getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
                 *ret_local = LOCK_FILE_INIT;
                 if (ret_global)
                         *ret_global = LOCK_FILE_INIT;
@@ -2366,7 +2366,7 @@ int image_name_lock(
         if (!image_name_is_valid(name))
                 return -EINVAL;
 
-        if (getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
+        if (secure_getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
                 *ret = (LockFile) LOCK_FILE_INIT;
                 return 0;
         }
@@ -2520,6 +2520,18 @@ int image_root_pick(
 
         *ret = TAKE_PTR(s);
         return 0;
+}
+
+bool image_root_is_standard(ImageClass c, const char *path) {
+        assert(c >= 0);
+        assert(c < _IMAGE_CLASS_MAX);
+        assert(path);
+
+        /* Returns true if the specified path is the persistent or the runtime image directory of the
+         * specified image class, as used by the system. Only a syntactic comparison is done, i.e. symlinks
+         * are not resolved. */
+
+        return PATH_IN_SET(path, image_root_to_string(c), image_root_runtime_to_string(c));
 }
 
 BUS_DEFINE_PROPERTY_GET(bus_property_get_image_is_read_only, "b", Image, (int) image_is_read_only);

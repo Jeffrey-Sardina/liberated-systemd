@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -13,9 +14,11 @@
 #include "sd-json.h"
 #include "sd-varlink.h"
 
+#include "alloc-util.h"
 #include "dirent-util.h"
 #include "fd-util.h"
 #include "io-util.h"
+#include "json-stream.h"
 #include "json-util.h"
 #include "memfd-util.h"
 #include "path-util.h"
@@ -441,7 +444,7 @@ TEST(sync_call_disconnect) {
                 _cleanup_close_pair_ int connfd[2] = EBADF_PAIR;
                 _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
 
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
                 ASSERT_OK(sd_varlink_connect_fd(&c, TAKE_FD(connfd[1])));
 
                 /* Close the server side, so that the call fails */
@@ -468,7 +471,7 @@ TEST(sync_call_bad_message) {
                 _cleanup_close_pair_ int connfd[2] = EBADF_PAIR;
                 _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
 
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
                 ASSERT_OK(sd_varlink_connect_fd(&c, TAKE_FD(connfd[1])));
 
                 /* Send an unparsable message from the server side */
@@ -494,7 +497,7 @@ TEST(sync_call_timeout) {
                 _cleanup_close_pair_ int connfd[2] = EBADF_PAIR;
                 _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
 
-                ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+                ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
                 ASSERT_OK(sd_varlink_connect_fd(&c, TAKE_FD(connfd[1])));
                 ASSERT_OK(sd_varlink_set_relative_timeout(c, 50 * USEC_PER_MSEC));
 
@@ -523,7 +526,7 @@ TEST(invalid_parameter) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "foo.mytest.Invalid", method_invalid));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -538,6 +541,555 @@ TEST(invalid_parameter) {
                                       SD_JSON_BUILD_PAIR_STRING("idontexist", "bar")));
 
         ASSERT_OK(sd_event_loop(e));
+}
+
+static int method_ping(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
+        return sd_varlink_reply(link, /* parameters= */ NULL);
+}
+
+static int reply_ping(sd_varlink *link, sd_json_variant *parameters, const char *error_id, sd_varlink_reply_flags_t flags, void *userdata) {
+        ASSERT_NULL(error_id);
+        ASSERT_OK(sd_event_exit(sd_varlink_get_event(link), EXIT_SUCCESS));
+        return 0;
+}
+
+TEST(listen_address_long_path) {
+        /* sd_varlink_server_listen_address() must listen on a socket path that doesn't fit into sun_path.
+         * Create a directory whose path is longer than sun_path, and listen on a socket in it twice, so that
+         * the second server has to remove the socket inode that the first server created. The socket must
+         * get the requested access mode. A client that connects to the path must get a reply. */
+
+        _cleanup_(rm_rf_physical_and_freep) char *tmpdir = NULL;
+        ASSERT_OK(mkdtemp_malloc("/tmp/varlink-test-long-path-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxXXXXXX", &tmpdir));
+
+        _cleanup_free_ char *sp = path_join(tmpdir, "socket");
+        ASSERT_NOT_NULL(sp);
+        ASSERT_GE(strlen(sp), SUN_PATH_LEN);
+
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        ASSERT_OK(sd_event_default(&e));
+
+        /* Listen once and free the server. The socket inode remains in the directory. */
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ASSERT_OK(sd_varlink_server_new(&s, /* flags= */ 0));
+        ASSERT_OK(sd_varlink_server_listen_address(s, sp, 0600));
+        s = sd_varlink_server_unref(s);
+
+        /* Listen again on the same path. */
+        ASSERT_OK(sd_varlink_server_new(&s, /* flags= */ 0));
+        ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.Ping", method_ping));
+        ASSERT_OK(sd_varlink_server_listen_address(s, sp, 0600));
+        ASSERT_OK(sd_varlink_server_attach_event(s, e, /* priority= */ 0));
+
+        struct stat st;
+        ASSERT_OK_ERRNO(stat(sp, &st));
+        ASSERT_TRUE(S_ISSOCK(st.st_mode));
+        ASSERT_EQ(st.st_mode & 0777, 0600u);
+
+        /* Connect via the path and call the method. */
+        _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
+        ASSERT_OK(sd_varlink_connect_address(&c, sp));
+        ASSERT_OK(sd_varlink_attach_event(c, e, /* priority= */ 0));
+        ASSERT_OK(sd_varlink_bind_reply(c, reply_ping));
+        ASSERT_OK(sd_varlink_invoke(c, "io.test.Ping", /* parameters= */ NULL));
+
+        ASSERT_OK(sd_event_loop(e));
+}
+
+#define SERVER_TIMEOUT_USEC (100U * USEC_PER_MSEC)
+
+/* Keep in sync with VARLINK_DEFAULT_SERVER_READ_TIMEOUT_USEC in sd-varlink.c */
+#define SERVER_READ_TIMEOUT_DEFAULT_USEC (60U * USEC_PER_SEC)
+
+typedef struct ServerTimeoutPeer {
+        sd_varlink *link;
+        usec_t disconnected;
+} ServerTimeoutPeer;
+
+typedef struct ServerTimeoutTest {
+        ServerTimeoutPeer peers[2];
+} ServerTimeoutTest;
+
+#define SERVER_TIMEOUT_TEST_INIT                                        \
+        (ServerTimeoutTest) {                                           \
+                .peers[0].disconnected = USEC_INFINITY,                 \
+                .peers[1].disconnected = USEC_INFINITY,                 \
+        }
+
+static void on_server_timeout_disconnect(sd_varlink_server *s, sd_varlink *link, void *userdata) {
+        ServerTimeoutTest *t = ASSERT_PTR(userdata);
+
+        /* The server drops its reference to the connection after this callback, hence forget the pointer */
+        FOREACH_ELEMENT(p, t->peers)
+                if (p->link == link) {
+                        p->link = NULL;
+                        p->disconnected = now(CLOCK_MONOTONIC);
+                        return;
+                }
+
+        assert_not_reached();
+}
+
+static int on_server_timeout_expired(sd_event_source *s, uint64_t usec, void *userdata) {
+        bool *expired = ASSERT_PTR(userdata);
+
+        *expired = true;
+        return 0;
+}
+
+static bool server_timeout_wait(sd_event *e, const ServerTimeoutPeer *p, usec_t timeout) {
+        _cleanup_(sd_event_source_disable_unrefp) sd_event_source *timer = NULL;
+        bool expired = false;
+
+        /* Run the event loop until the connection is closed, or the timeout passed. Returns true if the
+         * connection was closed. */
+
+        ASSERT_OK(sd_event_add_time_relative(e, &timer, CLOCK_MONOTONIC, timeout, /* accuracy= */ 1,
+                                             on_server_timeout_expired, &expired));
+
+        while (p->disconnected == USEC_INFINITY && !expired)
+                ASSERT_OK(sd_event_run(e, UINT64_MAX));
+
+        return p->disconnected != USEC_INFINITY;
+}
+
+static void server_timeout_run_pending(sd_event *e) {
+        /* Process everything that is pending, without waiting for anything */
+        while (ASSERT_OK(sd_event_run(e, /* timeout= */ 0)) > 0)
+                ;
+}
+
+static void server_timeout_send(int fd, const char *data, size_t size) {
+        /* Use send() with MSG_NOSIGNAL rather than write(), so that a server that closed the connection
+         * already doesn't get us killed by SIGPIPE */
+        ASSERT_OK_EQ_ERRNO(send(fd, data, size, MSG_NOSIGNAL), (ssize_t) size);
+}
+
+static void assert_peer_disconnected(int fd, bool disconnected) {
+        char buf[4096];
+        ssize_t n;
+
+        /* Checks whether the peer sees EOF or nothing at all. Anything the server sent to the peer is
+         * discarded. If the server closed the connection without reading everything the peer sent, the peer
+         * sees ECONNRESET instead of EOF. */
+        do
+                n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        while (n > 0);
+
+        if (!disconnected)
+                ASSERT_ERROR_ERRNO(n, EAGAIN);
+        else if (n < 0)
+                ASSERT_ERROR_ERRNO(n, ECONNRESET);
+        else
+                ASSERT_OK_ZERO_ERRNO(n);
+}
+
+static sd_json_variant* peer_read_reply(sd_event *e, int fd) {
+        usec_t until = usec_add(now(CLOCK_MONOTONIC), 5 * USEC_PER_SEC);
+        _cleanup_free_ char *buf = NULL;
+        size_t n = 0;
+
+        /* Run the event loop until the peer received a complete message, and check that it is a
+         * successful reply, and the only message */
+        while (n == 0 || !memchr(buf, 0, n)) {
+                ASSERT_NOT_NULL(GREEDY_REALLOC(buf, n + 64U * 1024U));
+
+                size_t available = MALLOC_ELEMENTSOF(buf) - n;
+                ssize_t k = recv(fd, buf + n, available, MSG_DONTWAIT);
+                if (k < 0 && errno == EAGAIN) {
+                        ASSERT_LT(now(CLOCK_MONOTONIC), until);
+                        ASSERT_OK(sd_event_run(e, 100 * USEC_PER_MSEC));
+                        continue;
+                }
+                ASSERT_GT(k, 0);
+                n += k;
+        }
+
+        /* Exactly one message */
+        ASSERT_EQ(strlen(buf) + 1, n);
+
+        sd_json_variant *reply = NULL;
+        ASSERT_OK(sd_json_parse(buf, /* flags= */ 0, &reply, /* reterr_line= */ NULL, /* reterr_column= */ NULL));
+        ASSERT_NULL(sd_json_variant_by_key(reply, "error"));
+        return reply;
+}
+
+static void assert_peer_reply(sd_event *e, int fd) {
+        sd_json_variant_unref(peer_read_reply(e, fd));
+}
+
+static void server_timeout_new(sd_event *e, ServerTimeoutTest *t, sd_varlink_server **ret) {
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+
+        assert(t);
+        assert(ret);
+
+        /* Creates a server with the default timeouts */
+        ASSERT_OK(sd_varlink_server_new(&s, /* flags= */ 0));
+        ASSERT_OK(sd_varlink_server_set_description(s, "timeout-server"));
+        sd_varlink_server_set_userdata(s, t);
+        ASSERT_OK(sd_varlink_server_bind_disconnect(s, on_server_timeout_disconnect));
+        ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.Ping", method_ping));
+        ASSERT_OK(sd_varlink_server_attach_event(s, e, /* priority= */ 0));
+
+        *ret = TAKE_PTR(s);
+}
+
+static void server_timeout_add_peer(sd_varlink_server *s, const char *description, ServerTimeoutPeer *p, int *ret_peer_fd) {
+        _cleanup_close_pair_ int fds[2] = EBADF_PAIR;
+
+        assert(p);
+        assert(ret_peer_fd);
+
+        /* Adds a server connection, and returns the raw socket of the peer */
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, fds));
+        ASSERT_OK(sd_varlink_server_add_connection(s, fds[0], &p->link));
+        TAKE_FD(fds[0]);
+        ASSERT_OK(sd_varlink_set_description(p->link, description));
+
+        *ret_peer_fd = TAKE_FD(fds[1]);
+}
+
+static void server_timeout_hangup(sd_event *e, ServerTimeoutPeer *p, int *fd) {
+        assert(p);
+        assert(fd);
+
+        /* Hang up, so that the server closes the connection. The server and the connection reference each
+         * other, and since the event loop is never exited, nothing else would close it. */
+        *fd = safe_close(*fd);
+        ASSERT_TRUE(server_timeout_wait(e, p, 50 * SERVER_TIMEOUT_USEC));
+        ASSERT_NULL(p->link);
+}
+
+static void assert_read_deadline(sd_varlink *link, usec_t started) {
+        usec_t deadline = json_stream_get_timeout(&link->stream);
+
+        /* A message the peer started sending at or after 'started' must be received completely before the
+         * default read timeout elapses. Waiting for that is too slow for a test, hence only check the
+         * deadline. */
+        ASSERT_NE(deadline, USEC_INFINITY);
+        ASSERT_GE(deadline, started + SERVER_READ_TIMEOUT_DEFAULT_USEC);
+        ASSERT_LE(deadline, now(CLOCK_MONOTONIC) + SERVER_READ_TIMEOUT_DEFAULT_USEC);
+}
+
+static const char partial_message[] = "{\"method\":\"io.test.Ping\",";
+
+TEST(server_timeouts_default) {
+        /* By default, the idle timeout is disabled, and the read timeout is enabled. Changing them applies
+         * to existing and new connections, and 0 restores the default. */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int fd = -EBADF, other_fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+
+        server_timeout_add_peer(s, "peer", &t.peers[0], &fd);
+        JsonStream *stream = &t.peers[0].link->stream;
+
+        ASSERT_EQ(stream->server_idle_timeout, USEC_INFINITY);
+        ASSERT_EQ(stream->server_read_timeout, SERVER_READ_TIMEOUT_DEFAULT_USEC);
+
+        /* An idle connection has no deadline, and is kept open */
+        ASSERT_EQ(json_stream_get_timeout(stream), USEC_INFINITY);
+        server_timeout_run_pending(e);
+        ASSERT_EQ(sd_varlink_server_current_connections(s), 1U);
+
+        /* The server timeouts are independent of the method call timeout */
+        ASSERT_OK(sd_varlink_set_relative_timeout(t.peers[0].link, SERVER_TIMEOUT_USEC));
+        ASSERT_EQ(json_stream_get_timeout(stream), USEC_INFINITY);
+
+        /* Changing the timeouts applies to existing connections … */
+        ASSERT_OK(sd_varlink_server_set_idle_timeout(s, 1 * USEC_PER_SEC));
+        ASSERT_OK(sd_varlink_server_set_read_timeout(s, 2 * USEC_PER_SEC));
+        ASSERT_EQ(stream->server_idle_timeout, 1 * USEC_PER_SEC);
+        ASSERT_EQ(stream->server_read_timeout, 2 * USEC_PER_SEC);
+        ASSERT_EQ(json_stream_get_timeout(stream), stream->last_activity + 1 * USEC_PER_SEC);
+
+        /* … and to new ones */
+        server_timeout_add_peer(s, "other-peer", &t.peers[1], &other_fd);
+        JsonStream *other_stream = &t.peers[1].link->stream;
+        ASSERT_EQ(other_stream->server_idle_timeout, 1 * USEC_PER_SEC);
+        ASSERT_EQ(other_stream->server_read_timeout, 2 * USEC_PER_SEC);
+
+        /* 0 restores the defaults */
+        ASSERT_OK(sd_varlink_server_set_idle_timeout(s, /* timeout= */ 0));
+        ASSERT_OK(sd_varlink_server_set_read_timeout(s, /* timeout= */ 0));
+        FOREACH_ELEMENT(p, t.peers) {
+                ASSERT_EQ(p->link->stream.server_idle_timeout, USEC_INFINITY);
+                ASSERT_EQ(p->link->stream.server_read_timeout, SERVER_READ_TIMEOUT_DEFAULT_USEC);
+                ASSERT_EQ(json_stream_get_timeout(&p->link->stream), USEC_INFINITY);
+        }
+
+        /* Client connections don't get the server timeouts */
+        _cleanup_(sd_varlink_flush_close_unrefp) sd_varlink *c = NULL;
+        ASSERT_OK(sd_varlink_connect_fd(&c, TAKE_FD(other_fd)));
+        ASSERT_EQ(c->stream.server_idle_timeout, USEC_INFINITY);
+        ASSERT_EQ(c->stream.server_read_timeout, USEC_INFINITY);
+
+        /* Both connections still work. Exiting the event loop closes all connections. */
+        static const char ping[] = "{\"method\":\"io.test.Ping\"}";
+        server_timeout_send(fd, ping, sizeof(ping)); /* including the NUL terminator */
+        assert_peer_reply(e, fd);
+
+        ASSERT_OK(sd_varlink_attach_event(c, e, /* priority= */ 0));
+        ASSERT_OK(sd_varlink_bind_reply(c, reply_ping));
+        ASSERT_OK(sd_varlink_invoke(c, "io.test.Ping", /* parameters= */ NULL));
+        ASSERT_OK(sd_event_loop(e));
+}
+
+TEST(server_idle_timeout) {
+        /* The idle timeout closes peers that send nothing, but doesn't apply to peers that started sending a
+         * message */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int idle_fd = -EBADF, partial_fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+        ASSERT_OK(sd_varlink_server_set_idle_timeout(s, SERVER_TIMEOUT_USEC));
+
+        usec_t start = now(CLOCK_MONOTONIC);
+        server_timeout_add_peer(s, "idle-peer", &t.peers[0], &idle_fd);
+        server_timeout_add_peer(s, "partial-peer", &t.peers[1], &partial_fd);
+        server_timeout_send(partial_fd, partial_message, strlen(partial_message)); /* without the NUL terminator */
+
+        ASSERT_TRUE(server_timeout_wait(e, &t.peers[0], 50 * SERVER_TIMEOUT_USEC));
+        ASSERT_GE(t.peers[0].disconnected, start + SERVER_TIMEOUT_USEC);
+        assert_peer_disconnected(idle_fd, /* disconnected= */ true);
+
+        /* The partial peer is subject to the read timeout instead */
+        ASSERT_FALSE(server_timeout_wait(e, &t.peers[1], 2 * SERVER_TIMEOUT_USEC));
+        ASSERT_TRUE(json_stream_has_buffered_input(&t.peers[1].link->stream));
+        assert_read_deadline(t.peers[1].link, start);
+        assert_peer_disconnected(partial_fd, /* disconnected= */ false);
+
+        server_timeout_hangup(e, &t.peers[1], &partial_fd);
+        ASSERT_EQ(sd_varlink_server_current_connections(s), 0U);
+}
+
+TEST(server_idle_timeout_after_reply) {
+        /* The idle timeout counts from when the server is ready for the next method call, not from when the
+         * peer connected */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+        ASSERT_OK(sd_varlink_server_set_idle_timeout(s, 2 * SERVER_TIMEOUT_USEC));
+        server_timeout_add_peer(s, "peer", &t.peers[0], &fd);
+
+        ASSERT_FALSE(server_timeout_wait(e, &t.peers[0], SERVER_TIMEOUT_USEC));
+
+        usec_t sent = now(CLOCK_MONOTONIC);
+        static const char ping[] = "{\"method\":\"io.test.Ping\"}";
+        server_timeout_send(fd, ping, sizeof(ping)); /* including the NUL terminator */
+        assert_peer_reply(e, fd);
+
+        ASSERT_TRUE(server_timeout_wait(e, &t.peers[0], 50 * SERVER_TIMEOUT_USEC));
+        ASSERT_GE(t.peers[0].disconnected, sent + 2 * SERVER_TIMEOUT_USEC);
+        assert_peer_disconnected(fd, /* disconnected= */ true);
+}
+
+TEST(server_read_timeout) {
+        /* The read timeout closes peers that send an incomplete message, but doesn't apply to peers that send
+         * nothing */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int idle_fd = -EBADF, partial_fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+        ASSERT_OK(sd_varlink_server_set_read_timeout(s, SERVER_TIMEOUT_USEC));
+
+        server_timeout_add_peer(s, "idle-peer", &t.peers[0], &idle_fd);
+        server_timeout_add_peer(s, "partial-peer", &t.peers[1], &partial_fd);
+
+        /* Start sending only after a while, the read timeout must count from then */
+        ASSERT_FALSE(server_timeout_wait(e, &t.peers[1], 2 * SERVER_TIMEOUT_USEC));
+
+        usec_t start = now(CLOCK_MONOTONIC);
+        server_timeout_send(partial_fd, partial_message, strlen(partial_message)); /* without the NUL terminator */
+
+        ASSERT_TRUE(server_timeout_wait(e, &t.peers[1], 50 * SERVER_TIMEOUT_USEC));
+        ASSERT_GE(t.peers[1].disconnected, start + SERVER_TIMEOUT_USEC);
+        assert_peer_disconnected(partial_fd, /* disconnected= */ true);
+
+        /* The idle peer stays connected */
+        ASSERT_EQ(t.peers[0].disconnected, USEC_INFINITY);
+        assert_peer_disconnected(idle_fd, /* disconnected= */ false);
+        ASSERT_EQ(json_stream_get_timeout(&t.peers[0].link->stream), USEC_INFINITY);
+
+        server_timeout_hangup(e, &t.peers[0], &idle_fd);
+        ASSERT_EQ(sd_varlink_server_current_connections(s), 0U);
+}
+
+TEST(server_read_timeout_trickle) {
+        /* A peer that sends a message one byte at a time, more often than the read timeout, must still be
+         * closed once the read timeout passed since it started sending the message: data that continues an
+         * incomplete message doesn't extend the timeout. */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+        ASSERT_OK(sd_varlink_server_set_read_timeout(s, SERVER_TIMEOUT_USEC));
+        server_timeout_add_peer(s, "trickle-peer", &t.peers[0], &fd);
+
+        /* Sending the whole message (without the NUL terminator) at this pace takes about eight times the
+         * timeout. Stop sending once the server closed the connection. */
+        static const char message[] = "{\"method\":\"io.test.Ping\",\"parameters\":{}}";
+
+        usec_t start = now(CLOCK_MONOTONIC);
+        for (size_t i = 0; i < strlen(message) && t.peers[0].disconnected == USEC_INFINITY; i++) {
+                server_timeout_send(fd, message + i, 1);
+                (void) server_timeout_wait(e, &t.peers[0], SERVER_TIMEOUT_USEC / 5);
+        }
+
+        ASSERT_NE(t.peers[0].disconnected, USEC_INFINITY);
+        ASSERT_GE(t.peers[0].disconnected, start + SERVER_TIMEOUT_USEC);
+        ASSERT_EQ(sd_varlink_server_current_connections(s), 0U);
+        assert_peer_disconnected(fd, /* disconnected= */ true);
+}
+
+TEST(server_read_timeout_partial_after_complete) {
+        /* A peer that sends a complete message followed by the beginning of another one in a single write
+         * gets a reply to the first message. The incomplete message that remains in the input buffer is
+         * subject to the read timeout, counting from when the server was ready for it. */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ServerTimeoutTest t = SERVER_TIMEOUT_TEST_INIT;
+        _cleanup_close_ int fd = -EBADF;
+
+        ASSERT_OK(sd_event_new(&e));
+        server_timeout_new(e, &t, &s);
+        server_timeout_add_peer(s, "peer", &t.peers[0], &fd);
+
+        usec_t start = now(CLOCK_MONOTONIC);
+        static const char messages[] =
+                "{\"method\":\"io.test.Ping\"}\0"
+                "{\"method\":\"io.test.Ping\",";
+        server_timeout_send(fd, messages, sizeof(messages) - 1); /* without the final NUL terminator */
+
+        /* The first message gets a reply, and the connection stays open */
+        assert_peer_reply(e, fd);
+        ASSERT_EQ(t.peers[0].disconnected, USEC_INFINITY);
+        ASSERT_TRUE(sd_varlink_is_connected(t.peers[0].link));
+
+        ASSERT_TRUE(json_stream_has_buffered_input(&t.peers[0].link->stream));
+        assert_read_deadline(t.peers[0].link, start);
+
+        /* Complete the second message, which must get a reply, too */
+        static const char rest[] = "\"parameters\":{}}";
+        server_timeout_send(fd, rest, sizeof(rest)); /* including the NUL terminator */
+        assert_peer_reply(e, fd);
+
+        /* With no buffered input left, there's no deadline anymore */
+        ASSERT_FALSE(json_stream_has_buffered_input(&t.peers[0].link->stream));
+        ASSERT_EQ(json_stream_get_timeout(&t.peers[0].link->stream), USEC_INFINITY);
+
+        server_timeout_hangup(e, &t.peers[0], &fd);
+}
+
+#define NOTIFY_FOREVER_INTERVAL_USEC (20U * USEC_PER_MSEC)
+#define NOTIFY_FOREVER_TIMEOUT_USEC (200U * USEC_PER_MSEC)
+
+typedef struct NotifyForeverTest {
+        sd_varlink *server_link;
+        sd_event_source *notify_source;
+        unsigned n_notifications;
+        usec_t timed_out;
+} NotifyForeverTest;
+
+static int on_notify_forever(sd_event_source *s, uint64_t usec, void *userdata) {
+        NotifyForeverTest *t = ASSERT_PTR(userdata);
+
+        ASSERT_OK(sd_varlink_notifybo(t->server_link, SD_JSON_BUILD_PAIR_BOOLEAN("ping", true)));
+
+        ASSERT_OK(sd_event_source_set_time_relative(s, NOTIFY_FOREVER_INTERVAL_USEC));
+        ASSERT_OK(sd_event_source_set_enabled(s, SD_EVENT_ONESHOT));
+        return 0;
+}
+
+static int method_notify_forever(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
+        NotifyForeverTest *t = ASSERT_PTR(userdata);
+
+        /* Send a notification more often than the client's timeout, but never complete the call */
+        ASSERT_TRUE(FLAGS_SET(flags, SD_VARLINK_METHOD_MORE));
+        ASSERT_NULL(t->server_link);
+        t->server_link = sd_varlink_ref(link);
+
+        return sd_event_add_time_relative(sd_varlink_get_event(link), &t->notify_source, CLOCK_MONOTONIC,
+                                          NOTIFY_FOREVER_INTERVAL_USEC, /* accuracy= */ 1,
+                                          on_notify_forever, t);
+}
+
+static int reply_notify_forever(sd_varlink *link, sd_json_variant *parameters, const char *error_id, sd_varlink_reply_flags_t flags, void *userdata) {
+        NotifyForeverTest *t = ASSERT_PTR(userdata);
+
+        if (!error_id) {
+                ASSERT_TRUE(FLAGS_SET(flags, SD_VARLINK_REPLY_CONTINUES));
+                t->n_notifications++;
+                return 0;
+        }
+
+        ASSERT_STREQ(error_id, SD_VARLINK_ERROR_TIMEOUT);
+        t->timed_out = now(CLOCK_MONOTONIC);
+        return sd_event_exit(sd_varlink_get_event(link), EXIT_SUCCESS);
+}
+
+static int on_notify_forever_no_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
+        return sd_event_exit(sd_event_source_get_event(s), EXIT_FAILURE);
+}
+
+TEST(client_timeout_not_extended_by_replies) {
+        /* On the client side, the timeout applies to the method call as a whole. Replies that continue the
+         * call don't extend it, hence a call whose server keeps sending notifications without ever
+         * completing it must still time out. */
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        ASSERT_OK(sd_event_new(&e));
+
+        /* If the call never times out, fail instead of hanging */
+        ASSERT_OK(sd_event_add_time_relative(e, /* ret= */ NULL, CLOCK_MONOTONIC, 50 * NOTIFY_FOREVER_TIMEOUT_USEC,
+                                             /* accuracy= */ 0, on_notify_forever_no_timeout, /* userdata= */ NULL));
+
+        NotifyForeverTest t = {
+                .timed_out = USEC_INFINITY,
+        };
+
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
+        ASSERT_OK(sd_varlink_server_new(&s, SD_VARLINK_SERVER_INHERIT_USERDATA));
+        sd_varlink_server_set_userdata(s, &t);
+        ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.NotifyForever", method_notify_forever));
+        ASSERT_OK(sd_varlink_server_attach_event(s, e, /* priority= */ 0));
+
+        int connfd[2];
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
+        ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
+
+        _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
+        ASSERT_OK(sd_varlink_connect_fd(&c, connfd[1]));
+        ASSERT_OK(sd_varlink_set_relative_timeout(c, NOTIFY_FOREVER_TIMEOUT_USEC));
+        ASSERT_OK(sd_varlink_attach_event(c, e, SD_EVENT_PRIORITY_IMPORTANT));
+        sd_varlink_set_userdata(c, &t);
+        ASSERT_OK(sd_varlink_bind_reply(c, reply_notify_forever));
+
+        usec_t start = now(CLOCK_MONOTONIC);
+        ASSERT_OK(sd_varlink_observe(c, "io.test.NotifyForever", /* parameters= */ NULL));
+
+        ASSERT_OK_ZERO(sd_event_loop(e));
+        ASSERT_GE(t.timed_out, start + NOTIFY_FOREVER_TIMEOUT_USEC);
+        ASSERT_GT(t.n_notifications, 0U);
+
+        t.notify_source = sd_event_source_disable_unref(t.notify_source);
+        t.server_link = sd_varlink_close_unref(t.server_link);
 }
 
 typedef struct MandatoryTypeWithOptionalField {
@@ -595,7 +1147,7 @@ TEST(mandatory_type_with_optional_field) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "foo.mytest.MandatoryTypeWithOptionalField", method_mandatory_type_with_optional_field));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -636,7 +1188,7 @@ TEST(sentinel_error) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.ErrorSentinel", method_with_error_sentinel));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -676,7 +1228,7 @@ TEST(sentinel_empty) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.EmptySentinel", method_with_empty_sentinel));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -716,7 +1268,7 @@ TEST(sentinel_with_explicit_reply) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.SentinelButReply", method_with_sentinel_but_reply));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -772,7 +1324,7 @@ TEST(sentinel_oneway) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.Pong", method_oneway_sentinel_pong));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -858,7 +1410,8 @@ static void run_fd_association_after_oneway(bool bounded) {
                         "io.test.OnewayPulse", method_fd_association_oneway,
                         "io.test.DeliverFD", method_fd_association_receive));
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sockets));
+        ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0,
+                                   XSOCKET_ACCEPT_FD0, sockets));
         ASSERT_OK(sd_varlink_server_add_connection(server, sockets[0], /* ret= */ NULL));
         TAKE_FD(sockets[0]);
         ASSERT_OK(sd_varlink_connect_fd(&client, sockets[1]));
@@ -944,7 +1497,7 @@ TEST(fd_association_after_continued_reply) {
         ASSERT_OK(sd_varlink_server_attach_event(server, event, /* priority= */ 0));
         ASSERT_OK(sd_varlink_server_bind_method(
                         server, "io.test.DeliverReplies", method_fd_association_reply));
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sockets));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, sockets));
         ASSERT_OK(sd_varlink_server_add_connection(server, sockets[0], /* ret= */ NULL));
         TAKE_FD(sockets[0]);
         ASSERT_OK(sd_varlink_connect_fd(&client, sockets[1]));
@@ -986,7 +1539,7 @@ TEST(fiber_sentinel_error) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberSentinelError", method_fiber_sentinel_error));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -1026,7 +1579,7 @@ TEST(fiber_errno) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberErrno", method_fiber_errno));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -1065,7 +1618,7 @@ TEST(fiber_no_reply) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberNoReply", method_fiber_no_reply));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -1121,7 +1674,7 @@ TEST(fiber_stash) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberStash", method_fiber_stash));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -1174,7 +1727,7 @@ TEST(fiber_cancel_on_disconnect) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberSuspend", method_fiber_suspend));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1229,7 +1782,7 @@ TEST(fiber_no_cancel_after_reply) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberReplyThenSuspend", method_fiber_reply_then_suspend));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1262,7 +1815,7 @@ TEST(fiber_no_cancel_oneway) {
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.FiberSuspend", method_fiber_suspend));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1312,7 +1865,7 @@ TEST(idle_connection_frees_input_buffer) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.NotifyAndWait", method_notify_and_wait));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1406,7 +1959,7 @@ static void observe_channel_setup(sd_event *e, sd_varlink_server **ret_server, s
                         "io.test.NotifyOnce", method_notify_once));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1605,7 +2158,7 @@ TEST(observe_channel_no_event) {
         /* The channel needs the event loop of the link, so a link without one has to be refused with
          * -ENOPKG. The link has to stay usable after the failure. */
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         safe_close(connfd[0]);
 
         _cleanup_(sd_varlink_close_unrefp) sd_varlink *c = NULL;
@@ -1689,7 +2242,7 @@ static void run_sentinel_with_fds(bool use_fiber) {
                 ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.FDSentinel", method_with_fd_sentinel));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -1758,7 +2311,7 @@ TEST(notify_then_error) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.NotifyThenError", method_with_notify_then_error));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -2046,8 +2599,7 @@ static int upgrade_pipelining_client_fiber(void *arg) {
         /* Connect a raw socket and pipeline: upgrade JSON + \0 + raw data in a single write.
          * This tests that the server's byte-by-byte reading (SD_VARLINK_SERVER_UPGRADABLE)
          * doesn't consume the raw data into the varlink input buffer. */
-        fd = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0);
-        ASSERT_FD(fd);
+        ASSERT_OK(fd = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0));
         ASSERT_OK(connect_unix_path(fd, AT_FDCWD, arg));
 
         /* Build pipelined message: upgrade JSON + \0 + raw payload, all in one write */
@@ -2422,7 +2974,8 @@ TEST(ctrunc) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.CTrunc", method_ctrunc));
 
         int connfd[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair_full(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0,
+                                   XSOCKET_ACCEPT_FD0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -2491,7 +3044,7 @@ static void test_method_flags_one(const char *flags, int expected_error) {
         int r;
 
         ASSERT_OK(sd_varlink_server_new(&s, /* flags= */ 0));
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, fds));
         ASSERT_OK(sd_varlink_server_add_connection(s, fds[0], &v));
         TAKE_FD(fds[0]);
         sd_varlink_ref(v);
@@ -2560,7 +3113,7 @@ static void test_method_reply(sd_varlink_server *s, const char *request, const c
         _cleanup_close_pair_ int fds[2] = EBADF_PAIR;
         int r;
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, fds));
         ASSERT_OK(sd_varlink_server_add_connection(s, fds[0], &v));
         TAKE_FD(fds[0]);
         sd_varlink_ref(v);
@@ -2652,7 +3205,7 @@ TEST(add_connection_failure_cleanup) {
         ASSERT_NULL(sd_varlink_server_set_userdata(s, &c));
 
         ASSERT_OK(sd_varlink_server_set_connections_per_uid_max(s, 1));
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM, /* protocol= */ 0, fds));
 
         int bad_fd = ASSERT_OK(memfd_new("closed-fd"));
         ASSERT_OK_ERRNO(close(bad_fd));
@@ -2881,7 +3434,7 @@ TEST(async_call_after_pinned_reply) {
         ASSERT_OK(sd_varlink_server_bind_method(s, "io.test.Echo", method_echo));
         ASSERT_OK(varlink_server_bind_fiber(s, "io.test.Upgrade", method_upgrade));
 
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, connfd));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, connfd));
         ASSERT_OK(sd_varlink_server_add_connection(s, connfd[0], /* ret= */ NULL));
 
         t = (PinnedReplyTest) {
@@ -3028,7 +3581,7 @@ TEST(serialize_server) {
 
         /* Connection 1: a streaming method call, kept across serialization */
         int stream_fds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, stream_fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, stream_fds));
         ASSERT_OK(sd_varlink_server_add_connection(s, stream_fds[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *stream_client = NULL;
@@ -3040,7 +3593,7 @@ TEST(serialize_server) {
 
         /* Connection 2: a pending method call, not kept across serialization */
         int hang_fds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, hang_fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, hang_fds));
         ASSERT_OK(sd_varlink_server_add_connection(s, hang_fds[0], /* ret= */ NULL));
 
         unsigned hang_disconnected = 0;
@@ -3053,7 +3606,7 @@ TEST(serialize_server) {
 
         /* Connection 3: an idle connection with a partially received request, driven by hand */
         int raw_fds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, raw_fds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, raw_fds));
         _cleanup_close_ int raw_fd = raw_fds[1];
         sd_varlink *raw_server_link = NULL;
         ASSERT_OK(sd_varlink_server_add_connection(s, raw_fds[0], &raw_server_link));
@@ -3161,7 +3714,7 @@ TEST(serialize_client) {
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = make_serialize_server(e);
 
         int sfds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sfds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, sfds));
         ASSERT_OK(sd_varlink_server_add_connection(s, sfds[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -3247,7 +3800,7 @@ TEST(serialize_refused) {
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = make_serialize_server(e);
 
         int sfds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sfds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, sfds));
         ASSERT_OK(sd_varlink_server_add_connection(s, sfds[0], /* ret= */ NULL));
 
         _cleanup_(sd_varlink_unrefp) sd_varlink *c = NULL;
@@ -3289,7 +3842,7 @@ TEST(serialize_upgrading) {
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = make_serialize_server(e);
 
         int sfds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sfds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, sfds));
         _cleanup_close_ int raw_fd = sfds[1];
         ASSERT_OK(sd_varlink_server_add_connection(s, sfds[0], /* ret= */ NULL));
 
@@ -3328,7 +3881,7 @@ TEST(serialize_unclaimed) {
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = make_serialize_server(e);
 
         int sfds[2];
-        ASSERT_OK_ERRNO(socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sfds));
+        ASSERT_OK(xsocketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, /* protocol= */ 0, sfds));
         ASSERT_OK(sd_varlink_server_add_connection(s, sfds[0], /* ret= */ NULL));
 
         /* The client is not attached to the event loop, we only care about the server side here */
@@ -3411,6 +3964,46 @@ TEST(connection_id) {
 
         ASSERT_OK(sd_varlink_get_connection_id(v, &id));
         ASSERT_STREQ(id, saved_id);
+}
+
+TEST(exec_exit_timeout) {
+        _cleanup_(rm_rf_physical_and_freep) char *tmpdir = NULL;
+        _cleanup_(sd_varlink_unrefp) sd_varlink *v = NULL;
+
+        ASSERT_OK(mkdtemp_malloc("/tmp/varlink-test-XXXXXX", &tmpdir));
+        _cleanup_free_ char *marker = ASSERT_NOT_NULL(path_join(tmpdir, "marker"));
+
+        /* The child reads until the connection is closed, and then takes a while to exit. It must not be
+         * killed before it creates the marker file. */
+        ASSERT_OK_ERRNO(setenv("SYSTEMD_VARLINK_EXEC_EXIT_TIMEOUT_SEC", "30s", /* overwrite= */ true));
+        ASSERT_OK(sd_varlink_connect_exec(
+                        &v, "/bin/sh",
+                        STRV_MAKE("/bin/sh", "-c", "cat <&3 >/dev/null; sleep 0.5; touch \"$1\"", "sh", marker)));
+        ASSERT_OK(sd_varlink_close(v));
+        v = sd_varlink_unref(v);
+        ASSERT_OK_ERRNO(access(marker, F_OK));
+
+        /* The child does not exit on its own, hence it is terminated after the timeout. */
+        ASSERT_OK_ERRNO(setenv("SYSTEMD_VARLINK_EXEC_EXIT_TIMEOUT_SEC", "100ms", /* overwrite= */ true));
+        usec_t start = now(CLOCK_MONOTONIC);
+        ASSERT_OK(sd_varlink_connect_exec(&v, "/bin/sh", STRV_MAKE("/bin/sh", "-c", "exec sleep infinity")));
+        ASSERT_OK(sd_varlink_close(v));
+        v = sd_varlink_unref(v);
+        ASSERT_GE(usec_sub_unsigned(now(CLOCK_MONOTONIC), start), 100 * USEC_PER_MSEC);
+
+        /* The child accepts a protocol upgrade and keeps running. As the connection fds are handed off,
+         * the child must be terminated right away regardless of the timeout, otherwise this hangs. */
+        ASSERT_OK_ERRNO(setenv("SYSTEMD_VARLINK_EXEC_EXIT_TIMEOUT_SEC", "infinity", /* overwrite= */ true));
+        ASSERT_OK(sd_varlink_connect_exec(
+                        &v, "/bin/sh",
+                        STRV_MAKE("/bin/sh", "-c", "printf '{\"parameters\":{}}\\0' >&3; exec sleep infinity")));
+        _cleanup_close_ int input_fd = -EBADF, output_fd = -EBADF;
+        ASSERT_OK_POSITIVE(sd_varlink_call_and_upgrade(
+                        v, "io.test.Upgrade", /* parameters= */ NULL,
+                        /* ret_parameters= */ NULL, /* ret_error_id= */ NULL, &input_fd, &output_fd));
+        v = sd_varlink_unref(v);
+
+        ASSERT_OK_ERRNO(unsetenv("SYSTEMD_VARLINK_EXEC_EXIT_TIMEOUT_SEC"));
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

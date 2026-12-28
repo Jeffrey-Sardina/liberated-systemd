@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include <linux/magic.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 #include "pidref.h"
 #include "process-util.h"
 #include "random-util.h"
+#include "rlimit-util.h"
 #include "rm-rf.h"
 #include "socket-util.h"
 #include "stat-util.h"
@@ -512,6 +514,206 @@ TEST(rmdir_parents) {
         ASSERT_OK(rm_rf(temp, REMOVE_ROOT|REMOVE_PHYSICAL));
 }
 
+TEST(rmdir_parents_stop) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF;
+        const char *p, *s;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+
+        /* No parents, nothing to do */
+        ASSERT_OK_ZERO(rmdir_parents("/", "/"));
+        ASSERT_OK_ZERO(rmdir_parents("/leaf", "/elsewhere"));
+        ASSERT_OK_ZERO(rmdir_parents("leaf", "/elsewhere"));
+
+        /* Stops at the first directory that is not empty */
+        ASSERT_OK(mkdirat_parents(tfd, "a/b/c/leaf", 0755));
+        p = strjoina(t, "/a/keep");
+        ASSERT_OK(touch(p));
+        p = strjoina(t, "/a/b/c/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTEMPTY);
+        ASSERT_ERROR(is_dir_at(tfd, "a/b", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "a", /* follow= */ false));
+
+        /* Directories that don't exist are skipped */
+        ASSERT_OK_ERRNO(mkdirat(tfd, "d", 0755));
+        p = strjoina(t, "/d/e/f/leaf");
+        ASSERT_OK_ZERO(rmdir_parents(p, t));
+        ASSERT_ERROR(is_dir_at(tfd, "d", /* follow= */ false), ENOENT);
+
+        /* Nothing at or above stop is removed */
+        ASSERT_OK(mkdirat_parents(tfd, "g/h/i/leaf", 0755));
+        p = strjoina(t, "/g/h/i/leaf");
+        s = strjoina(t, "/g/h/i");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        s = strjoina(t, "/g/h/i/leaf/deeper");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "g/h/i", /* follow= */ false));
+        s = strjoina(t, "/g/other");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        ASSERT_ERROR(is_dir_at(tfd, "g/h", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "g", /* follow= */ false));
+
+        /* stop is compared component by component, not as a string */
+        ASSERT_OK(mkdirat_parents(tfd, "g/hx/i/leaf", 0755));
+        p = strjoina(t, "/g/hx/i/leaf");
+        s = strjoina(t, "/g/h");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        ASSERT_ERROR(is_dir_at(tfd, "g/hx", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "g", /* follow= */ false));
+
+        /* Redundant slashes and "." in path and stop */
+        ASSERT_OK(mkdirat_parents(tfd, "j/k/l/leaf", 0755));
+        p = strjoina(t, "//j/.//k/./l//leaf");
+        s = strjoina(t, "/./j//");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        ASSERT_ERROR(is_dir_at(tfd, "j/k", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "j", /* follow= */ false));
+}
+
+TEST(rmdir_parents_symlinks) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF;
+        const char *p, *s;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+
+        /* Below a symlink, directories are removed in its target, but rmdir() of the symlink fails */
+        ASSERT_OK(mkdirat_parents(tfd, "target/a/b/leaf", 0755));
+        ASSERT_OK_ERRNO(symlinkat("target", tfd, "rel"));
+        p = strjoina(t, "/rel/a/b/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        ASSERT_ERROR(is_dir_at(tfd, "target/a", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "target", /* follow= */ false));
+        ASSERT_OK_POSITIVE(is_symlink_at(tfd, "rel"));
+
+        ASSERT_OK(mkdirat_parents(tfd, "target/c/leaf", 0755));
+        p = strjoina(t, "/target");
+        ASSERT_OK_ERRNO(symlinkat(p, tfd, "abs"));
+        p = strjoina(t, "/abs/c/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        ASSERT_ERROR(is_dir_at(tfd, "target/c", /* follow= */ false), ENOENT);
+
+        /* Also if the target is in another directory than the symlink */
+        ASSERT_OK(mkdirat_parents(tfd, "x/leaf", 0755));
+        ASSERT_OK(mkdirat_parents(tfd, "y/real/g/h/leaf", 0755));
+        ASSERT_OK_ERRNO(symlinkat("../y/real", tfd, "x/link"));
+        p = strjoina(t, "/x/link/g/h/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        ASSERT_ERROR(is_dir_at(tfd, "y/real/g", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "y/real", /* follow= */ false));
+        ASSERT_OK_POSITIVE(is_symlink_at(tfd, "x/link"));
+
+        /* A symlink at or above stop is not in the way */
+        ASSERT_OK(mkdirat_parents(tfd, "target/d/e/leaf", 0755));
+        p = strjoina(t, "/rel/d/e/leaf");
+        s = strjoina(t, "/rel");
+        ASSERT_OK_ZERO(rmdir_parents(p, s));
+        ASSERT_ERROR(is_dir_at(tfd, "target/d", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "target", /* follow= */ false));
+
+        /* Dangling symlinks, symlink loops and files in the way */
+        ASSERT_OK_ERRNO(symlinkat("missing", tfd, "dangling"));
+        ASSERT_OK_ERRNO(symlinkat("loop", tfd, "loop"));
+        p = strjoina(t, "/file");
+        ASSERT_OK(touch(p));
+
+        p = strjoina(t, "/dangling/f/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        p = strjoina(t, "/dangling/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        p = strjoina(t, "/loop/f/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ELOOP);
+        p = strjoina(t, "/loop/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        p = strjoina(t, "/file/f/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+        p = strjoina(t, "/file/leaf");
+        ASSERT_ERROR(rmdir_parents(p, t), ENOTDIR);
+}
+
+TEST(rmdir_parents_relative) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF;
+        int r;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+        ASSERT_OK(mkdirat_parents(tfd, "a/b/c/leaf", 0755));
+        ASSERT_OK(mkdirat_parents(tfd, "d/e/leaf", 0755));
+
+        r = ASSERT_OK(pidref_safe_fork("(test-rmdir-parents)", FORK_DEATHSIG_SIGTERM|FORK_WAIT|FORK_LOG, /* ret= */ NULL));
+        if (r == 0) {
+                ASSERT_OK_ERRNO(fchdir(tfd));
+
+                ASSERT_OK_ZERO(rmdir_parents("a/b/c/leaf", "a"));
+
+                /* A relative path never reaches an absolute stop */
+                ASSERT_OK_ZERO(rmdir_parents("d/e/leaf", t));
+
+                _exit(EXIT_SUCCESS);
+        }
+
+        ASSERT_ERROR(is_dir_at(tfd, "a/b", /* follow= */ false), ENOENT);
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "a", /* follow= */ false));
+        ASSERT_ERROR(is_dir_at(tfd, "d", /* follow= */ false), ENOENT);
+}
+
+TEST(rmdir_parents_deep) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_free_ char *p = NULL, *s = NULL;
+        _cleanup_close_ int tfd = -EBADF;
+        int r;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+
+        /* As deep as PATH_MAX allows for a relative path */
+        ASSERT_NOT_NULL(p = strrep("d/", 2000));
+        ASSERT_NOT_NULL(s = strrep("d/", 1000));
+        ASSERT_OK(mkdirat_parents(tfd, p, 0755));
+
+        /* With far fewer fds than levels */
+        r = ASSERT_OK(pidref_safe_fork("(test-rmdir-parents)", FORK_DEATHSIG_SIGTERM|FORK_WAIT|FORK_LOG, /* ret= */ NULL));
+        if (r == 0) {
+                ASSERT_OK_ERRNO(setrlimit(RLIMIT_NOFILE, &RLIMIT_MAKE_CONST(32)));
+                ASSERT_OK_ERRNO(fchdir(tfd));
+
+                ASSERT_OK_ZERO(rmdir_parents(p, s));
+                ASSERT_OK_POSITIVE(is_dir_at(tfd, s, /* follow= */ false));
+                ASSERT_NOT_NULL(path_extend(&s, "d"));
+                ASSERT_ERROR(is_dir_at(tfd, s, /* follow= */ false), ENOENT);
+
+                ASSERT_OK_ZERO(rmdir_parents(p, "."));
+
+                _exit(EXIT_SUCCESS);
+        }
+
+        ASSERT_ERROR(is_dir_at(tfd, "d", /* follow= */ false), ENOENT);
+}
+
+TEST(rmdir_parents_not_empty) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF;
+        const char *p;
+        int r;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+
+        ASSERT_OK(mkdirat_parents(tfd, "a/b/c/leaf", 0755));
+        p = strjoina(t, "/a/b/c/other");
+        ASSERT_OK(touch(p));
+        p = strjoina(t, "/a/b/c/leaf");
+
+        /* In the common case the deepest parent isn't empty, which is found out without opening anything */
+        r = ASSERT_OK(pidref_safe_fork("(test-rmdir-parents)", FORK_DEATHSIG_SIGTERM|FORK_WAIT|FORK_LOG, /* ret= */ NULL));
+        if (r == 0) {
+                ASSERT_OK_ERRNO(setrlimit(RLIMIT_NOFILE, &RLIMIT_MAKE_CONST(0)));
+                ASSERT_ERROR(rmdir_parents(p, t), ENOTEMPTY);
+                _exit(EXIT_SUCCESS);
+        }
+
+        ASSERT_OK_POSITIVE(is_dir_at(tfd, "a/b/c", /* follow= */ false));
+}
+
 static void test_parse_cifs_service_one(const char *f, const char *h, const char *s, const char *d, int ret) {
         _cleanup_free_ char *a = NULL, *b = NULL, *c = NULL;
 
@@ -711,6 +913,46 @@ TEST(openat_report_new_sticky) {
         ASSERT_OK(fd = openat_report_new(tfd, "regular", O_RDWR, 0666, /* ret_newly_created= */ NULL));
 }
 
+TEST(openat2_harder) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF, fd = -EBADF;
+        int r;
+
+        tfd = ASSERT_OK(mkdtemp_open(/* template= */ NULL, O_PATH, &t));
+        ASSERT_OK_ERRNO(mkdirat(tfd, "a", 0755));
+
+        r = openat2_harder(tfd, "a", &(struct open_how) { .flags = O_PATH|O_CLOEXEC });
+        if (r == -ENOSYS || ERRNO_IS_NEG_PRIVILEGE(r))
+                return (void) log_tests_skipped_errno(r, "openat2() not available");
+        fd = ASSERT_OK(r);
+        ASSERT_OK_POSITIVE(inode_same_at(tfd, "a", fd, /* fileb= */ NULL, AT_EMPTY_PATH));
+        fd = safe_close(fd);
+
+        /* ".." doesn't leave the root */
+        fd = ASSERT_OK(openat2_harder(tfd, "a/../../..", &(struct open_how) {
+                                .flags = O_PATH|O_CLOEXEC,
+                                .resolve = RESOLVE_IN_ROOT,
+                        }));
+        ASSERT_OK_POSITIVE(inode_same_at(tfd, /* filea= */ NULL, fd, /* fileb= */ NULL, AT_EMPTY_PATH));
+        fd = safe_close(fd);
+
+        /* Other errors than EAGAIN are returned right away */
+        ASSERT_ERROR(openat2_harder(tfd, "missing", &(struct open_how) { .flags = O_PATH|O_CLOEXEC }), ENOENT);
+        ASSERT_ERROR(openat2_harder(tfd, "a/../..", &(struct open_how) {
+                                .flags = O_PATH|O_CLOEXEC,
+                                .resolve = RESOLVE_BENEATH,
+                        }), EXDEV);
+
+        /* So is EAGAIN with RESOLVE_CACHED, an O_CREAT open can't be done from the cache */
+        r = openat2_harder(tfd, "b", &(struct open_how) {
+                                .flags = O_CREAT|O_WRONLY|O_CLOEXEC,
+                                .mode = 0644,
+                                .resolve = RESOLVE_CACHED,
+                        });
+        if (r != -EINVAL) /* RESOLVE_CACHED needs kernel 5.12 */
+                ASSERT_ERROR(r, EAGAIN);
+}
+
 TEST(xopenat_full) {
         _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
         _cleanup_close_ int tfd = -EBADF, fd = -EBADF, fd2 = -EBADF;
@@ -797,6 +1039,50 @@ TEST(xopenat_regular) {
         ASSERT_OK_ERRNO(unlink("/tmp/xopenat-regular-test"));
 }
 
+TEST(xopenat_regular_fs) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF, fd = -EBADF;
+
+        ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
+
+        /* Regular files and directories on a regular filesystem pass across create/open/reopen modes. */
+        fd = ASSERT_OK(xopenat_full(tfd, "file", O_RDWR|O_CREAT|O_EXCL, XO_REGULAR|XO_REGULAR_FS, 0600));
+        fd = safe_close(fd);
+
+        fd = ASSERT_OK(xopenat_full(tfd, "file", O_RDWR, XO_REGULAR|XO_REGULAR_FS|XO_NOCOW, MODE_INVALID));
+        fd = safe_close(fd);
+
+        fd = ASSERT_OK(xopenat_full(tfd, "dir", O_DIRECTORY|O_CREAT, XO_REGULAR_FS, 0755));
+        ASSERT_OK(fd_verify_directory(fd));
+        fd = safe_close(fd);
+
+        fd = ASSERT_OK(xopenat_full(tfd, "dir", /* open_flags= */ 0, XO_AUTO_RW_RO|XO_REGULAR_FS, MODE_INVALID));
+        ASSERT_OK(fd_verify_directory(fd));
+        fd = safe_close(fd);
+
+        ASSERT_OK_ERRNO(symlinkat("missing", tfd, "dangling"));
+        ASSERT_ERROR(xopenat_full(tfd, "dangling", O_DIRECTORY|O_CREAT, XO_REGULAR_FS, 0755), ELOOP);
+        ASSERT_ERROR(xopenat_full(tfd, "dangling", O_RDWR|O_CREAT, XO_REGULAR_FS, 0600), ELOOP);
+
+        if (path_is_fs_type("/proc", PROC_SUPER_MAGIC) > 0) {
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc/version", O_RDONLY, XO_REGULAR_FS, /* mode= */ 0), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc/version", O_RDONLY, XO_REGULAR|XO_REGULAR_FS, /* mode= */ 0), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc/version", O_PATH, XO_REGULAR_FS, /* mode= */ 0), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc", O_RDONLY|O_DIRECTORY, XO_REGULAR_FS, /* mode= */ 0), EMEDIUMTYPE);
+
+                /* Inode type checks still precede the filesystem check. */
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc", O_RDONLY, XO_REGULAR|XO_REGULAR_FS, /* mode= */ 0), EISDIR);
+                ASSERT_ERROR(xopenat_full(AT_FDCWD, "/proc/version", O_PATH, XO_SOCKET|XO_REGULAR_FS, /* mode= */ 0), ENOTSOCK);
+
+                /* Empty-path reopen and single-component creation against a procfs fd reject it. */
+                _cleanup_close_ int pfd = ASSERT_OK(xopenat(AT_FDCWD, "/proc", O_PATH|O_DIRECTORY));
+                ASSERT_ERROR(xopenat_full(pfd, /* path= */ NULL, O_RDONLY|O_DIRECTORY, XO_EMPTY_PATH|XO_REGULAR_FS, /* mode= */ 0), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(pfd, "nonexistent", O_WRONLY|O_CREAT, XO_REGULAR_FS, 0600), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(pfd, "nonexistent", O_WRONLY|O_CREAT|O_EXCL, XO_REGULAR_FS, 0600), EMEDIUMTYPE);
+                ASSERT_ERROR(xopenat_full(pfd, "nonexistent", O_DIRECTORY|O_CREAT, XO_REGULAR_FS, 0755), EMEDIUMTYPE);
+        }
+}
+
 TEST(xopenat_empty_path) {
         _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
         _cleanup_close_ int tfd = -EBADF, fd = -EBADF;
@@ -855,7 +1141,7 @@ TEST(xopenat_socket) {
         ASSERT_OK(tfd = mkdtemp_open(/* template= */ NULL, /* flags= */ 0, &t));
 
         /* Create a Unix domain socket via bind(). */
-        fd = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0);
+        fd = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0);
         ASSERT_OK(fd);
 
         const char *sockpath = strjoina(t, "/test.sock");
@@ -1089,6 +1375,36 @@ TEST(readlinkat_malloc) {
         ASSERT_STREQ(p, expect);
         p = mfree(p);
         q = mfree(q);
+}
+
+TEST(readlinkat_append) {
+        _cleanup_(rm_rf_physical_and_freep) char *t = NULL;
+        _cleanup_close_ int tfd = -EBADF, fd = -EBADF;
+        _cleanup_free_ char *buf = NULL;
+        size_t n = 0;
+
+        tfd = ASSERT_OK(mkdtemp_open(/* template= */ NULL, O_PATH, &t));
+        ASSERT_OK_ERRNO(symlinkat("target", tfd, "a"));
+        ASSERT_OK_ERRNO(symlinkat("other/target", tfd, "b"));
+        ASSERT_OK_ERRNO(mkdirat(tfd, "dir", 0755));
+
+        /* Targets go one after the other, each NUL-terminated if the caller keeps the NUL */
+        ASSERT_OK(readlinkat_append(tfd, "a", &buf, &n));
+        ASSERT_EQ(n, STRLEN("target"));
+        ASSERT_STREQ(buf, "target");
+        n++;
+
+        fd = ASSERT_OK(xopenat(tfd, "b", O_PATH|O_NOFOLLOW));
+        ASSERT_OK(readlinkat_append(fd, "", &buf, &n));
+        ASSERT_EQ(n, STRLEN("target") + 1 + STRLEN("other/target"));
+        ASSERT_STREQ(buf, "target");
+        ASSERT_STREQ(buf + STRLEN("target") + 1, "other/target");
+
+        /* Failures leave the buffer and the length alone */
+        ASSERT_ERROR(readlinkat_append(tfd, "dir", &buf, &n), EINVAL);
+        ASSERT_ERROR(readlinkat_append(tfd, "missing", &buf, &n), ENOENT);
+        ASSERT_EQ(n, STRLEN("target") + 1 + STRLEN("other/target"));
+        ASSERT_STREQ(buf + STRLEN("target") + 1, "other/target");
 }
 
 TEST(xat_fdroot) {

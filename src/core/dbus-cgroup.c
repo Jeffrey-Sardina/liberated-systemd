@@ -524,6 +524,7 @@ static int bus_cgroup_set_transient_property(
 
         } else if (STR_IN_SET(name, "DelegateControllers", "DisableControllers")) {
                 CGroupMask mask = 0;
+                bool empty = true;
 
                 if (streq(name, "DelegateControllers") && !UNIT_VTABLE(u)->can_delegate)
                         return sd_bus_error_set(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Delegation not available for unit type");
@@ -541,6 +542,11 @@ static int bus_cgroup_set_transient_property(
                                 return r;
                         if (r == 0)
                                 break;
+
+                        empty = false;
+
+                        if (strv_contains(CGROUP_CONTROLLERS_V1_ONLY, t))
+                                continue;
 
                         cc = cgroup_controller_from_string(t);
                         if (cc < 0)
@@ -563,21 +569,24 @@ static int bus_cgroup_set_transient_property(
                         if (streq(name, "DelegateControllers")) {
 
                                 c->delegate = true;
-                                if (mask == 0)
+                                if (empty)
                                         c->delegate_controllers = 0;
                                 else
                                         c->delegate_controllers |= mask;
 
-                                unit_write_settingf(u, flags, name, "Delegate=%s", strempty(t));
+                                /* An empty assignment resets the list when it is read back */
+                                if (mask != 0 || c->delegate_controllers == 0)
+                                        unit_write_settingf(u, flags, name, "Delegate=%s", strempty(t));
 
                         } else if (streq(name, "DisableControllers")) {
 
-                                if (mask == 0)
+                                if (empty)
                                         c->disable_controllers = 0;
                                 else
                                         c->disable_controllers |= mask;
 
-                                unit_write_settingf(u, flags, name, "%s=%s", name, strempty(t));
+                                if (mask != 0 || empty)
+                                        unit_write_settingf(u, flags, name, "%s=%s", name, strempty(t));
                         }
                 }
 
@@ -600,6 +609,8 @@ static int bus_cgroup_set_transient_property(
                         if (r == 0)
                                 break;
 
+                        if (!string_is_safe(path, STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS))
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
                         if (!path_is_normalized(path) || !path_is_absolute(path))
                                 return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "%s= expects a normalized absolute path.", name);
 
@@ -668,6 +679,12 @@ static int bus_cgroup_set_transient_property(
                                                 "%s expects a valid BPF attach type, got '%s'.",
                                                 name, a);
 
+                        if (!string_is_safe(p, STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS))
+                                return sd_bus_error_setf(
+                                                reterr_error,
+                                                SD_BUS_ERROR_INVALID_ARGS,
+                                                "Path specified in %s= contains invalid characters.",
+                                                name);
                         if (!path_is_normalized(p) || !path_is_absolute(p))
                                 return sd_bus_error_setf(
                                                 reterr_error,
@@ -1252,6 +1269,8 @@ int bus_cgroup_set_property(
 
                 while ((r = sd_bus_message_read(message, "(st)", &path, &u64)) > 0) {
 
+                        if (!string_is_safe(path, STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS))
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
                         if (!path_is_normalized(path))
                                 return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", path, name);
 
@@ -1335,6 +1354,8 @@ int bus_cgroup_set_property(
 
                 while ((r = sd_bus_message_read(message, "(st)", &path, &weight)) > 0) {
 
+                        if (!string_is_safe(path, STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS))
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
                         if (!path_is_normalized(path))
                                 return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", path, name);
 
@@ -1412,6 +1433,8 @@ int bus_cgroup_set_property(
 
                 while ((r = sd_bus_message_read(message, "(st)", &path, &target)) > 0) {
 
+                        if (!string_is_safe(path, STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS))
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path specified in %s= contains invalid characters.", name);
                         if (!path_is_normalized(path))
                                 return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Path '%s' specified in %s= is not normalized.", path, name);
 

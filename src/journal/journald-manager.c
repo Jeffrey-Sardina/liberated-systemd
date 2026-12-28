@@ -54,6 +54,7 @@
 #include "memory-util.h"
 #include "mkdir.h"
 #include "path-util.h"
+#include "pidref.h"
 #include "prioq.h"
 #include "process-util.h"
 #include "rm-rf.h"
@@ -222,7 +223,7 @@ void manager_space_usage_message(Manager *m, JournalStorage *storage) {
 
         const JournalMetrics *metrics = &storage->metrics;
 
-        manager_driver_message(m, 0,
+        manager_driver_message(m, /* object_pidref= */ NULL,
                                LOG_MESSAGE_ID(SD_MESSAGE_JOURNAL_USAGE_STR),
                                LOG_MESSAGE("%s (%s) is %s, max %s, %s free.",
                                            storage->name, storage->path,
@@ -967,7 +968,7 @@ static void manager_write_to_journal(
                 uid_t uid,
                 const struct iovec *iovec,
                 size_t n,
-                const dual_timestamp *ts,
+                const triple_timestamp *ts,
                 int priority) {
 
         bool vacuumed = false;
@@ -1083,29 +1084,43 @@ static void manager_write_to_journal(
                 iovec[n++] = IOVEC_MAKE_STRING(k);                      \
         }
 
+static bool pidfd_id_is_valid(uint64_t id) {
+        /* client_context_get_internal() acquires the inode ID before looking up the context. */
+        return id > 0;
+}
+
 static void manager_dispatch_message_real(
                 Manager *m,
                 struct iovec *iovec, size_t n, size_t mm,
                 const ClientContext *c,
                 const struct timeval *tv,
                 int priority,
-                pid_t object_pid) {
+                const PidRef *object_pidref) {
 
         char source_time[STRLEN("_SOURCE_REALTIME_TIMESTAMP=") + DECIMAL_STR_MAX(usec_t)];
         _unused_ _cleanup_free_ char *cmdline1 = NULL, *cmdline2 = NULL;
         uid_t journal_uid;
-        ClientContext *o;
+        ClientContext *object = NULL;
+        int r;
 
         assert(m);
         assert(iovec);
         assert(n > 0);
         assert(n +
                N_IOVEC_META_FIELDS +
-               (pid_is_valid(object_pid) ? N_IOVEC_OBJECT_FIELDS : 0) +
+               (pidref_is_set(object_pidref) ? N_IOVEC_OBJECT_FIELDS : 0) +
                client_context_extra_fields_n_iovec(c) <= mm);
 
+        if (pidref_is_set(object_pidref)) {
+                r = client_context_get(m, object_pidref, /* ucred= */ NULL, /* label= */ NULL, /* unit_id= */ NULL, &object);
+                if (r < 0)
+                        log_ratelimit_full_errno(r == -ESRCH ? LOG_DEBUG : LOG_WARNING, r, JOURNAL_LOG_RATELIMIT,
+                                                 "Failed to acquire context for object PID " PID_FMT ", ignoring: %m", object_pidref->pid);
+        }
+
         if (c) {
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, c->pid, pid_t, pid_is_valid, PID_FMT, "_PID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, c->pidref.pid, pid_t, pid_is_valid, PID_FMT, "_PID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, c->pidref.fd_id, uint64_t, pidfd_id_is_valid, "%" PRIu64, "_PIDFDID");
                 IOVEC_ADD_NUMERIC_FIELD(iovec, n, c->uid, uid_t, uid_is_valid, UID_FMT, "_UID");
                 IOVEC_ADD_NUMERIC_FIELD(iovec, n, c->gid, gid_t, gid_is_valid, GID_FMT, "_GID");
 
@@ -1140,32 +1155,32 @@ static void manager_dispatch_message_real(
 
         assert(n <= mm);
 
-        if (pid_is_valid(object_pid) && client_context_get(m, object_pid, /* ucred= */ NULL, /* label= */ NULL, /* unit_id= */ NULL, &o) >= 0) {
-
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->pid, pid_t, pid_is_valid, PID_FMT, "OBJECT_PID");
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->uid, uid_t, uid_is_valid, UID_FMT, "OBJECT_UID");
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->gid, gid_t, gid_is_valid, GID_FMT, "OBJECT_GID");
+        if (object) {
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->pidref.pid, pid_t, pid_is_valid, PID_FMT, "OBJECT_PID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->pidref.fd_id, uint64_t, pidfd_id_is_valid, "%" PRIu64, "OBJECT_PIDFDID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->uid, uid_t, uid_is_valid, UID_FMT, "OBJECT_UID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->gid, gid_t, gid_is_valid, GID_FMT, "OBJECT_GID");
 
                 /* See above for size limits, only ->cmdline may be large, so use a heap allocation for it. */
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->comm, "OBJECT_COMM");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->exe, "OBJECT_EXE");
-                if (o->cmdline)
-                        cmdline2 = set_iovec_string_field(iovec, &n, "OBJECT_CMDLINE=", o->cmdline);
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->comm, "OBJECT_COMM");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->exe, "OBJECT_EXE");
+                if (object->cmdline)
+                        cmdline2 = set_iovec_string_field(iovec, &n, "OBJECT_CMDLINE=", object->cmdline);
 
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->capability_quintet.effective, uint64_t, capability_is_set, "%" PRIx64, "OBJECT_CAP_EFFECTIVE");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->label, "OBJECT_SELINUX_CONTEXT");
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->auditid, uint32_t, audit_session_is_valid, "%" PRIu32, "OBJECT_AUDIT_SESSION");
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->loginuid, uid_t, uid_is_valid, UID_FMT, "OBJECT_AUDIT_LOGINUID");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->capability_quintet.effective, uint64_t, capability_is_set, "%" PRIx64, "OBJECT_CAP_EFFECTIVE");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->label, "OBJECT_SELINUX_CONTEXT");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->auditid, uint32_t, audit_session_is_valid, "%" PRIu32, "OBJECT_AUDIT_SESSION");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->loginuid, uid_t, uid_is_valid, UID_FMT, "OBJECT_AUDIT_LOGINUID");
 
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->cgroup, "OBJECT_SYSTEMD_CGROUP");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->session, "OBJECT_SYSTEMD_SESSION");
-                IOVEC_ADD_NUMERIC_FIELD(iovec, n, o->owner_uid, uid_t, uid_is_valid, UID_FMT, "OBJECT_SYSTEMD_OWNER_UID");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->unit, "OBJECT_SYSTEMD_UNIT");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->user_unit, "OBJECT_SYSTEMD_USER_UNIT");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->slice, "OBJECT_SYSTEMD_SLICE");
-                IOVEC_ADD_STRING_FIELD(iovec, n, o->user_slice, "OBJECT_SYSTEMD_USER_SLICE");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->cgroup, "OBJECT_SYSTEMD_CGROUP");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->session, "OBJECT_SYSTEMD_SESSION");
+                IOVEC_ADD_NUMERIC_FIELD(iovec, n, object->owner_uid, uid_t, uid_is_valid, UID_FMT, "OBJECT_SYSTEMD_OWNER_UID");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->unit, "OBJECT_SYSTEMD_UNIT");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->user_unit, "OBJECT_SYSTEMD_USER_UNIT");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->slice, "OBJECT_SYSTEMD_SLICE");
+                IOVEC_ADD_STRING_FIELD(iovec, n, object->user_slice, "OBJECT_SYSTEMD_USER_SLICE");
 
-                IOVEC_ADD_ID128_FIELD(iovec, n, o->invocation_id, "OBJECT_SYSTEMD_INVOCATION_ID");
+                IOVEC_ADD_ID128_FIELD(iovec, n, object->invocation_id, "OBJECT_SYSTEMD_INVOCATION_ID");
         }
 
         assert(n <= mm);
@@ -1209,15 +1224,16 @@ static void manager_dispatch_message_real(
         /* Get the closest, linearized time we have for this log event from the event loop. (Note that we do
          * not use the source time, and not even the time the event was originally seen, but instead simply
          * the time we started processing it, as we want strictly linear ordering in what we write out.) */
-        struct dual_timestamp ts;
-        event_dual_timestamp_now(m->event, &ts);
+        triple_timestamp ts;
+        event_triple_timestamp_now(m->event, &ts);
 
         (void) manager_forward_socket(m, iovec, n, &ts, priority);
 
         manager_write_to_journal(m, journal_uid, iovec, n, &ts, priority);
+        client_context_put(m, object);
 }
 
-void manager_driver_message_internal(Manager *m, pid_t object_pid, const char *format, ...) {
+void manager_driver_message_internal(Manager *m, const PidRef *object_pidref, const char *format, ...) {
         struct iovec *iovec;
         size_t n = 0, k, mm;
         va_list ap;
@@ -1247,7 +1263,7 @@ void manager_driver_message_internal(Manager *m, pid_t object_pid, const char *f
         va_end(ap);
 
         if (r >= 0)
-                manager_dispatch_message_real(m, iovec, n, mm, m->my_context, /* tv= */ NULL, LOG_INFO, object_pid);
+                manager_dispatch_message_real(m, iovec, n, mm, m->my_context, /* tv= */ NULL, LOG_INFO, object_pidref);
 
         while (k < n)
                 free(iovec[k++].iov_base);
@@ -1262,7 +1278,7 @@ void manager_driver_message_internal(Manager *m, pid_t object_pid, const char *f
                 n = 3;
                 iovec[n++] = IOVEC_MAKE_STRING("PRIORITY=4");
                 iovec[n++] = IOVEC_MAKE_STRING(buf);
-                manager_dispatch_message_real(m, iovec, n, mm, m->my_context, /* tv= */ NULL, LOG_INFO, object_pid);
+                manager_dispatch_message_real(m, iovec, n, mm, m->my_context, /* tv= */ NULL, LOG_INFO, object_pidref);
         }
 }
 
@@ -1272,7 +1288,7 @@ void manager_dispatch_message(
                 ClientContext *c,
                 const struct timeval *tv,
                 int priority,
-                pid_t object_pid) {
+                const PidRef *object_pidref) {
 
         uint64_t available = 0;
         int rl;
@@ -1306,13 +1322,13 @@ void manager_dispatch_message(
 
                 /* Write a suppression message if we suppressed something */
                 if (rl > 1)
-                        manager_driver_message(m, c->pid,
+                        manager_driver_message(m, &c->pidref,
                                               LOG_MESSAGE_ID(SD_MESSAGE_JOURNAL_DROPPED_STR),
                                               LOG_MESSAGE("Suppressed %i messages from %s", rl - 1, c->unit),
                                               LOG_ITEM("N_DROPPED=%i", rl - 1));
         }
 
-        manager_dispatch_message_real(m, iovec, n, mm, c, tv, priority, object_pid);
+        manager_dispatch_message_real(m, iovec, n, mm, c, tv, priority, object_pidref);
 }
 
 int manager_flush_to_var(Manager *m, bool require_flag_file) {
@@ -1451,7 +1467,7 @@ finish:
                 }
         }
 
-        manager_driver_message(m, 0,
+        manager_driver_message(m, /* object_pidref= */ NULL,
                               LOG_MESSAGE("Time spent on flushing to %s is %s for %u entries.",
                                           m->system_storage.path,
                                           FORMAT_TIMESPAN(usec_sub_unsigned(now(CLOCK_MONOTONIC), start), 0),
@@ -1507,6 +1523,7 @@ int manager_process_datagram(
         ssize_t n;
         int *fds = NULL, v = 0;
         size_t n_fds = 0;
+        int r;
 
         /* We use NAME_MAX space for the SELinux label here. The kernel currently enforces no limit, but
          * according to suggestions from the SELinux people this will change and it will probably be
@@ -1518,7 +1535,8 @@ int manager_process_datagram(
          * The issue is fixed on glibc-2.35 (8fba672472ae0055387e9315fc2eddfa6775ca79). */
         CMSG_BUFFER_TYPE(CMSG_SPACE(sizeof(struct ucred)) +
                          CMSG_SPACE_TIMEVAL +
-                         CMSG_SPACE(sizeof(int)) + /* fd */
+                         CMSG_SPACE(sizeof(int)) + /* SCM_RIGHTS */
+                         CMSG_SPACE(sizeof(int)) + /* SCM_PIDFD */
                          CMSG_SPACE(NAME_MAX) /* selinux label */) control = {};
 
         union sockaddr_union sa = {};
@@ -1595,39 +1613,54 @@ int manager_process_datagram(
         /* And a trailing NUL, just in case */
         m->buffer[n] = 0;
 
+        /* Only native messages need to pin the sender: looking up an OBJECT_PID= while dispatching
+         * an entry may evict unpinned contexts. */
+        bool message = n > 0 && n_fds == 0;
+        bool file = fd == m->native_fd && n == 0 && n_fds == 1;
+        ClientContext *context = NULL;
+        if ((message || file) && fd != m->audit_fd && ucred && pid_is_valid(ucred->pid)) {
+                r = client_context_get_for_datagram(m, &msghdr, label, /* add_ref= */ fd == m->native_fd, &context);
+                if (r < 0)
+                        log_ratelimit_warning_errno(r, JOURNAL_LOG_RATELIMIT,
+                                                    "Failed to retrieve credentials for PID " PID_FMT ", ignoring: %m",
+                                                    ucred->pid);
+        }
+
         if (fd == m->syslog_fd) {
-                if (n > 0 && n_fds == 0)
-                        manager_process_syslog_message(m, m->buffer, n, ucred, tv, label);
+                if (message)
+                        manager_process_syslog_message(m, m->buffer, n, ucred, tv, context);
                 else if (n_fds > 0)
                         log_ratelimit_warning(JOURNAL_LOG_RATELIMIT,
                                               "Got file descriptors via syslog socket. Ignoring.");
 
+                client_context_put(m, context);
                 if (tv)
                         m->syslog_timestamp = timeval_load(tv);
 
         } else if (fd == m->native_fd) {
-                if (n > 0 && n_fds == 0)
-                        manager_process_native_message(m, m->buffer, n, ucred, tv, label);
-                else if (n == 0 && n_fds == 1)
-                        (void) manager_process_native_file(m, fds[0], ucred, tv, label);
+                if (message)
+                        manager_process_native_message(m, m->buffer, n, ucred, tv, context);
+                else if (file)
+                        (void) manager_process_native_file(m, fds[0], ucred, tv, context);
                 else if (n_fds > 0)
                         log_ratelimit_warning(JOURNAL_LOG_RATELIMIT,
                                               "Got too many file descriptors via native socket. Ignoring.");
 
+                client_context_release(m, context);
                 if (tv)
                         m->native_timestamp = timeval_load(tv);
 
         } else {
                 assert(fd == m->audit_fd);
 
-                if (n > 0 && n_fds == 0)
+                if (message)
                         manager_process_audit_message(m, m->buffer, n, ucred, &sa, msghdr.msg_namelen);
                 else if (n_fds > 0)
                         log_ratelimit_warning(JOURNAL_LOG_RATELIMIT,
                                               "Got file descriptors via audit socket. Ignoring.");
         }
 
-        close_many(fds, n_fds);
+        cmsg_close_all(&msghdr);
 
         if (tv)
                 sync_req_revalidate_by_timestamp(m);
@@ -1705,12 +1738,56 @@ static int dispatch_sigusr2(sd_event_source *es, const struct signalfd_siginfo *
         return 0;
 }
 
+static bool manager_should_exit_immediately(Manager *m, const struct signalfd_siginfo *si) {
+        assert(m);
+        assert(si);
+
+        /* The sockets of a namespaced instance are stopped together with the instance, hence nobody would
+         * process the queued messages after we exit. Let's process them before exiting. */
+        if (m->namespace)
+                return false;
+
+        /* In the initrd, PID 1 sends SIGTERM right before switching root, without waiting for us to exit.
+         * If we continued to process pending messages, PID 1 would refuse to start the new instance in the
+         * host until we exit, and messages from the host would be processed by us. This is especially
+         * problematic on old kernels that do not support pivot_root() from the initrd, as we would stay in
+         * the old root, which is being destroyed, and the messages would be lost. Hence, exit immediately
+         * without reading anything more. The messages that are still queued in the sockets will be
+         * processed by the new instance. */
+        if (!in_initrd())
+                return false;
+
+        /* If the signal is not sent by PID 1, e.g. by an administrator, we are not switching root. Let's
+         * process the queued messages before exiting. */
+        if (si->ssi_pid != 1)
+                return false;
+
+        /* Even if the sender PID is 1, it may be systemd-shutdown, which also sends SIGTERM on shutdown
+         * from the initrd and waits for us to exit. As there is no new instance in that case, let's process
+         * the queued messages before exiting. If the root has been already switched, reading the
+         * executable of PID 1 may fail. Then, the sender is not systemd-shutdown, hence let's exit
+         * immediately. */
+        _cleanup_free_ char *exe = NULL;
+        if (get_process_exe(1, &exe) < 0)
+                return true;
+
+        return !path_equal(exe, SYSTEMD_SHUTDOWN_BINARY_PATH);
+}
+
 static int dispatch_sigterm(sd_event_source *es, const struct signalfd_siginfo *si, void *userdata) {
         _cleanup_(sd_event_source_disable_unrefp) sd_event_source *news = NULL;
         Manager *m = ASSERT_PTR(userdata);
         int r;
 
+        assert(si);
+
         log_received_signal(LOG_INFO, si);
+
+        if (manager_should_exit_immediately(m, si)) {
+                /* Pass the streams not stored in PID 1 yet, otherwise they would be closed on exit. */
+                (void) manager_flush_stream_notify_queue(m);
+                return sd_event_exit(m->event, /* code= */ 0);
+        }
 
         (void) sd_event_source_set_enabled(es, SD_EVENT_OFF); /* Make sure this handler is called at most once */
 
@@ -1991,7 +2068,7 @@ static int dispatch_notify_event(sd_event_source *es, int fd, uint32_t revents, 
 
         } else if (m->stdout_streams_notify_queue)
                 /* Dispatch one stream notification event */
-                stdout_stream_send_notify(m->stdout_streams_notify_queue);
+                (void) stdout_stream_send_notify(m->stdout_streams_notify_queue);
 
         /* Leave us enabled if there's still more to do. */
         if (m->send_watchdog || m->stdout_streams_notify_queue)
@@ -2058,9 +2135,9 @@ static int manager_connect_notify(Manager *m) {
                 return log_error_errno(r, "NOTIFY_SOCKET set to invalid value '%s': %m", e);
         sa_len = r;
 
-        m->notify_fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        m->notify_fd = xsocket(AF_UNIX, SOCK_DGRAM|SOCK_NONBLOCK, /* protocol= */ 0);
         if (m->notify_fd < 0)
-                return log_error_errno(errno, "Failed to create notify socket: %m");
+                return log_error_errno(m->notify_fd, "Failed to create notify socket: %m");
 
         (void) fd_inc_sndbuf(m->notify_fd, NOTIFY_SNDBUF_SIZE);
 

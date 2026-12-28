@@ -295,6 +295,19 @@ static int dns_scope_emit_one(DnsScope *s, int fd, int family, DnsPacket *p) {
                         return -EMSGSIZE; /* This means: try TCP instead */
 
                 r = manager_write(s->manager, fd, p);
+                if (dns_icmp_error_is_ignorable(r)) {
+                        /* The packet fits, hence this is an ICMP error we ignore that arrived on the connected
+                         * socket just now, and was returned instead of sending anything. Reporting it cleared
+                         * it, hence simply try again, once. */
+                        log_debug_errno(r, "Got ICMP error as pending socket error on DNS UDP socket while sending, retrying: %m");
+                        r = manager_write(s->manager, fd, p);
+                }
+                if (dns_icmp_error_is_ignorable(r)) {
+                        /* Again? Then treat it like a lost packet, i.e. let the regular timeout trigger a
+                         * retransmission. Our caller would interpret these errors as something else. */
+                        log_debug_errno(r, "Got ICMP error as pending socket error on DNS UDP socket while sending again, treating packet as lost: %m");
+                        break;
+                }
                 if (r < 0)
                         return r;
 
@@ -467,9 +480,9 @@ static int dns_scope_socket(
                 }
         }
 
-        fd = socket(sa.sa.sa_family, type|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        fd = xsocket(sa.sa.sa_family, type|SOCK_NONBLOCK, /* protocol= */ 0);
         if (fd < 0)
-                return -errno;
+                return fd;
 
         if (type == SOCK_STREAM) {
                 r = setsockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, /* value= */ true);
@@ -855,9 +868,10 @@ DnsScopeMatch dns_scope_good_domain(
                     (s->family == AF_INET6 && dns_name_endswith(domain, "ip6.arpa") > 0))
                         return DNS_SCOPE_LAST_RESORT;
 
-                if ((dns_name_endswith(domain, "local") > 0 && /* only resolve names ending in .local via mDNS */
-                     dns_name_equal(domain, "local") == 0 &&   /* but not the single-label "local" name itself */
-                     manager_is_own_hostname(s->manager, domain) <= 0)) /* never resolve the local hostname via mDNS */
+                /* Only resolve names below .local via mDNS, but not the single-label "local" name itself,
+                 * and never the local hostname */
+                if (dns_name_endswith_strict(domain, "local") > 0 &&
+                    manager_is_own_hostname(s->manager, domain) <= 0)
                         return DNS_SCOPE_YES_BASE + 1; /* Return +1, as the top-level .local domain matches, i.e. one label */
 
                 return DNS_SCOPE_NO;
@@ -912,6 +926,12 @@ bool dns_scope_good_key(DnsScope *s, const DnsResourceKey *key) {
         if (!IN_SET(key->class, DNS_CLASS_IN, DNS_CLASS_ANY))
                 return false;
 
+        const char *name = dns_resource_key_name(key);
+
+        /* Never send special names like "foo.onion" to the network, on any protocol */
+        if (dns_name_dont_resolve(name))
+                return false;
+
         if (s->protocol == DNS_PROTOCOL_DNS) {
 
                 /* On classic DNS, looking up non-address RRs is always fine. (Specifically, we want to
@@ -922,8 +942,6 @@ bool dns_scope_good_key(DnsScope *s, const DnsResourceKey *key) {
                 /* Unless explicitly overridden, we refuse to look up A and AAAA RRs on the root and
                  * single-label domains, under the assumption that those should be resolved via LLMNR or
                  * search path only, and should not be leaked onto the internet. */
-                const char* name = dns_resource_key_name(key);
-
                 if (!s->manager->resolve_unicast_single_label &&
                     dns_name_is_single_label(name))
                         return false;
@@ -1745,6 +1763,11 @@ int dns_scope_add_dnssd_registered_services(DnsScope *scope) {
         scope->announced = false;
 
         HASHMAP_FOREACH(service, scope->manager->dnssd_registered_services) {
+                /* A service whose records failed to render, e.g. after a hostname change made its name
+                 * too long, has none to add. */
+                if (!service->ptr_rr || !service->srv_rr)
+                        continue;
+
                 service->withdrawn = false;
 
                 r = dns_zone_put(&scope->zone, scope, service->ptr_rr, /* probe= */ false);

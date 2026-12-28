@@ -131,7 +131,7 @@ units = [
           'symlinks' : ['sysinit.target.wants/'],
         },
         {
-          'file' : 'ldconfig.service',
+          'file' : 'ldconfig.service.in',
           'conditions' : ['ENABLE_LDCONFIG'],
           'symlinks' : ['sysinit.target.wants/'],
         },
@@ -566,7 +566,6 @@ units = [
         {
           'file' : 'systemd-keyring-setup.service.in',
           'conditions' : ['HAVE_OPENSSL', 'HAVE_RUST'],
-          'symlinks' : ['sysinit.target.wants/'],
         },
         {
           'file' : 'systemd-localed.service.in',

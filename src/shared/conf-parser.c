@@ -292,6 +292,7 @@ int config_parse(
 
         _cleanup_free_ char *section = NULL, *continuation = NULL;
         _cleanup_fclose_ FILE *ours = NULL;
+        size_t continuation_len = 0;
         unsigned line = 0, section_line = 0;
         bool section_ignored = false, bom_seen = false;
         struct stat st;
@@ -333,8 +334,7 @@ int config_parse(
 
         for (;;) {
                 _cleanup_free_ char *buf = NULL;
-                bool escaped = false;
-                char *l, *p, *e;
+                char *l;
 
                 r = read_line(f, LONG_LINE_MAX, &buf);
                 if (r == 0)
@@ -369,43 +369,28 @@ int config_parse(
                         }
                 }
 
-                if (continuation) {
-                        if (strlen(continuation) + strlen(l) > LONG_LINE_MAX) {
+                /* A continued line ends in a space, so escapes cannot span physical lines. */
+                bool escaped = strspn_from_end(l, "\\") % 2 != 0;
+                if (continuation || escaped) {
+                        size_t len = strlen(l);
+                        if (continuation_len + len > LONG_LINE_MAX) {
                                 if (flags & CONFIG_PARSE_WARN)
                                         log_error("%s:%u: Continuation line too long", filename, line);
                                 return -ENOBUFS;
                         }
 
-                        if (!strextend(&continuation, l)) {
+                        if (escaped)
+                                l[len - 1] = ' ';
+
+                        if (!strextendn_full(&continuation, &continuation_len, l, len)) {
                                 if (flags & CONFIG_PARSE_WARN)
                                         log_oom();
                                 return -ENOMEM;
                         }
 
-                        p = continuation;
-                } else
-                        p = l;
-
-                for (e = p; *e; e++) {
                         if (escaped)
-                                escaped = false;
-                        else if (*e == '\\')
-                                escaped = true;
-                }
-
-                if (escaped) {
-                        *(e-1) = ' ';
-
-                        if (!continuation) {
-                                continuation = strdup(l);
-                                if (!continuation) {
-                                        if (flags & CONFIG_PARSE_WARN)
-                                                log_oom();
-                                        return -ENOMEM;
-                                }
-                        }
-
-                        continue;
+                                continue;
+                        l = continuation;
                 }
 
                 r = parse_line(unit,
@@ -418,7 +403,7 @@ int config_parse(
                                &section,
                                &section_line,
                                &section_ignored,
-                               p,
+                               l,
                                userdata);
                 if (r < 0) {
                         if (flags & CONFIG_PARSE_WARN)
@@ -427,6 +412,7 @@ int config_parse(
                 }
 
                 continuation = mfree(continuation);
+                continuation_len = 0;
         }
 
         if (continuation) {
@@ -543,22 +529,27 @@ static int config_parse_many_files(
 
         /* First process the first found main config file. */
         STRV_FOREACH(fn, conf_files) {
-                _cleanup_fclose_ FILE *f = NULL;
-                r = chase_and_fopenat_unlocked(root_fd, root_fd, *fn, CHASE_MUST_BE_REGULAR, "re", /* ret_path= */ NULL, &f);
+                _cleanup_(conf_file_freep) ConfFile *c = NULL;
+                r = conf_file_new_at(
+                                *fn, root, root_fd,
+                                CONF_FILES_REGULAR | CONF_FILES_FILTER_MASKED_BY_SYMLINK,
+                                &c);
                 if (r == -ENOENT)
                         continue;
+                if (r == -ERFKILL) /* Masked, do not fall back to a file with lower priority. */
+                        break;
                 if (r < 0)
                         return log_full_errno(level, r, "Failed to open %s: %m", *fn);
 
-                if (inodes) {
-                        if (fstat(fileno(f), &st) < 0)
-                                return log_full_errno(level, errno, "Failed to stat %s: %m", *fn);
-
-                        if (set_contains(inodes, &st)) {
-                                log_debug("%s: symlink to/symlinked as drop-in, will be read later.", *fn);
-                                break;
-                        }
+                if (set_contains(inodes, &c->st)) {
+                        log_debug("%s: symlink to/symlinked as drop-in, will be read later.", *fn);
+                        break;
                 }
+
+                _cleanup_fclose_ FILE *f = NULL;
+                r = fdopen_independent(c->fd, "re", &f);
+                if (r < 0)
+                        return log_full_errno(level, r, "Failed to open %s: %m", *fn);
 
                 r = config_parse(/* unit= */ NULL, *fn, f, sections, lookup, table, flags, userdata, &st);
                 if (r < 0)
@@ -654,7 +645,8 @@ int config_parse_many_full(
                         dropin_dirname,
                         root,
                         root_fd,
-                        FLAGS_SET(flags, CONFIG_PARSE_WARN) ? CONF_FILES_WARN : 0,
+                        CONF_FILES_FILTER_MASKED_BY_SYMLINK |
+                        (FLAGS_SET(flags, CONFIG_PARSE_WARN) ? CONF_FILES_WARN : 0),
                         conf_file_dirs);
         if (r < 0)
                 return log_full_errno(FLAGS_SET(flags, CONFIG_PARSE_WARN) ? LOG_WARNING : LOG_DEBUG, r,
@@ -745,12 +737,13 @@ static int dropins_get_stats_by_path(
         if (!strextend(&dropin_dirname, ".d"))
                 return -ENOMEM;
 
+        /* Filter like config_parse_many_full() does, as callers compare the stats of both. */
         r = conf_files_list_dropins(
                         &files,
                         dropin_dirname,
                         /* root= */ NULL,
                         /* root_fd= */ XAT_FDROOT,
-                        /* flags= */ 0,
+                        CONF_FILES_FILTER_MASKED_BY_SYMLINK,
                         conf_file_dirs);
         if (r < 0)
                 return r;
