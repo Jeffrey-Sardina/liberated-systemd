@@ -1478,12 +1478,6 @@ C1F000-C1FFFF     (base 16)		Esys Srl
 				HUNTSVILLE  AL  35808
 				US
 
-8C-1F-64   (hex)		Siemens Industry Software Inc.
-611000-611FFF     (base 16)		Siemens Industry Software Inc.
-				46871 Bayside Parkway
-				Fremont  CA  94538
-				US
-
 8C-1F-64   (hex)		Green Access Ltd
 878000-878FFF     (base 16)		Green Access Ltd
 				Unit 1 Kensworthgate  200-204 High Street South
@@ -7145,12 +7139,6 @@ E89000-E89FFF     (base 16)		PADL Software Pty Ltd
 				Central Park  VIC  3145
 				AU
 
-8C-1F-64   (hex)		PDW
-527000-527FFF     (base 16)		PDW
-				3414 Governors Dr. SWSTE 350 PDW
-				Huntsville  AL  35805
-				US
-
 8C-1F-64   (hex)		Hensoldt Sensors GmbH
 904000-904FFF     (base 16)		Hensoldt Sensors GmbH
 				Woerthstrasse 85
@@ -8722,6 +8710,84 @@ DDC000-DDCFFF     (base 16)		MECT SRL
 				VIA E. FERMI 57/59
 				ALPIGNANO    10091
 				IT
+
+8C-1F-64   (hex)		Wicher Digital Technik Helmut Wicher e.K.
+403000-403FFF     (base 16)		Wicher Digital Technik Helmut Wicher e.K.
+				Am Hüttberg 38
+				Flörsbachtal  Hessen  63639
+				DE
+
+8C-1F-64   (hex)		Pneumax Spa
+325000-325FFF     (base 16)		Pneumax Spa
+				via cascina barbellina, 10
+				Lurano  Bergamo  24050
+				IT
+
+8C-1F-64   (hex)		Immutable Synergy
+EDE000-EDEFFF     (base 16)		Immutable Synergy
+				8A402 Alica Nagar, Lokhandwala Township, Kandivali East,
+				Mumbai  Maharashtra  400101
+				IN
+
+8C-1F-64   (hex)		Entron Technology (Shanghai) Inc.
+7AC000-7ACFFF     (base 16)		Entron Technology (Shanghai) Inc.
+				Room 406, 570 Shengxia Road, Pudong District, Shanghai, 201203, China
+				Shanghai    201203
+				CN
+
+8C-1F-64   (hex)		DEA SYSTEM SPA
+7C9000-7C9FFF     (base 16)		DEA SYSTEM SPA
+				VIA DELLA TECNICA 6
+				PIOVENE ROCCHETTE  VICENZA  36013
+				IT
+
+8C-1F-64   (hex)		Seisgadget Ltd.
+51B000-51BFFF     (base 16)		Seisgadget Ltd.
+				3-31-11 Omorikita Ota-ku
+				Tokyo    143-0016
+				JP
+
+8C-1F-64   (hex)		GBS COMMUNICATIONS, LLC
+0DB000-0DBFFF     (base 16)		GBS COMMUNICATIONS, LLC
+				10773 NW 58TH STREET, STE 712
+				DORAL  FL  33178
+				US
+
+8C-1F-64   (hex)		Siemens Industry Software Inc.
+611000-611FFF     (base 16)		Siemens Industry Software Inc.
+				46897 Bayside Parkway
+				Fremont  CA  94538
+				US
+
+8C-1F-64   (hex)		ATrack Technology Inc.
+71E000-71EFFF     (base 16)		ATrack Technology Inc.
+				6F., No. 539, Tanmei St., Neihu Dist., Taipei City 114044 , Taiwan (R.O.C.)
+				Taipei    114044
+				TW
+
+8C-1F-64   (hex)		SEVENSTAX GmbH
+2BD000-2BDFFF     (base 16)		SEVENSTAX GmbH
+				Günther-Wagner-Allee 19
+				Hannover  Niedersachsen  30177
+				DE
+
+8C-1F-64   (hex)		YUYAMA MFG Co.,Ltd
+05A000-05AFFF     (base 16)		YUYAMA MFG Co.,Ltd
+				1-4-30
+				MEISHINGUCHI,TOYONAKA  OSAKA  561-0841
+				JP
+
+8C-1F-64   (hex)		SURUGA SEIKI CO.,LTD.
+788000-788FFF     (base 16)		SURUGA SEIKI CO.,LTD.
+				505, Nanatsushinya, Shimizu-kuShizuoka-shi Shizuoka 424-8566JP
+				Shizuoka    424-8566
+				JP
+
+8C-1F-64   (hex)		Performance Drone Works
+527000-527FFF     (base 16)		Performance Drone Works
+				3414 Governors Dr. SWSTE 350 PDW
+				Huntsville  AL  35805
+				US
 
 8C-1F-64   (hex)		Jacobs Technology, Inc.
 A98000-A98FFF     (base 16)		Jacobs Technology, Inc.
@@ -17495,11 +17561,77 @@ EC7000-EC7FFF     (base 16)		Linglume (Shanghai) Technology Co., Ltd
 				Shanghai  Shanghai  201601
 				CN
 
+8C-1F-64   (hex)		Open System Solutions Limited
+613000-613FFF     (base 16)		Open System Solutions Limited
+				Unit 33, Mitchell Point, Ensign Way
+				Southampton  Hampshire  SO31 4RF
+				GB
+
 70-B3-D5   (hex)		Pneumax Spa
 A60000-A60FFF     (base 16)		Pneumax Spa
 				Via Cascina Barbellina 10
 				Lurano    24050
 				IT
+
+8C-1F-64   (hex)		Mobile Technologies Inc
+D6E000-D6EFFF     (base 16)		Mobile Technologies Inc
+				6850 NE Campus Way
+				Hillsboro    97124
+				US
+
+8C-1F-64   (hex)		Falco Systems LLC
+9B1000-9B1FFF     (base 16)		Falco Systems LLC
+				10, Bandery Str.
+				Ivano-Frankivsk  Kharkiv Oblast  76014
+				UA
+
+8C-1F-64   (hex)		Vites GmbH
+8B0000-8B0FFF     (base 16)		Vites GmbH
+				Einsteinstraße 32
+				Ottobrunn    85521
+				DE
+
+8C-1F-64   (hex)		I.S.A. - Altanova group srl
+EA9000-EA9FFF     (base 16)		I.S.A. - Altanova group srl
+				via Freguglia 2
+				Milano  MI  20122
+				IT
+
+8C-1F-64   (hex)		Pneumax Spa
+EF3000-EF3FFF     (base 16)		Pneumax Spa
+				via cascina barbellina, 10
+				Lurano  Bergamo  24050
+				IT
+
+8C-1F-64   (hex)		SRGNXT LLP
+A2A000-A2AFFF     (base 16)		SRGNXT LLP
+				Plot No 5, Aryabhatta Technology Park, Navanagar
+				Hubballi  Karnataka  580025
+				IN
+
+8C-1F-64   (hex)		YNERLAB
+87D000-87DFFF     (base 16)		YNERLAB
+				4, rue de la croix des rameaux
+				FEURS    42110
+				FR
+
+8C-1F-64   (hex)		Suzhou Nihone Electronic Technology Co.,Ltd.
+89D000-89DFFF     (base 16)		Suzhou Nihone Electronic Technology Co.,Ltd.
+				No. 185 Xiaoxiang Road, Huqiu District, Suzhou City 
+				Suzhou City   Jiangsu  215000
+				CN
+
+8C-1F-64   (hex)		Breas Medical AB
+39C000-39CFFF     (base 16)		Breas Medical AB
+				Företagsvägen 1
+				Mölnlycke    SE-435 33
+				SE
+
+8C-1F-64   (hex)		SpinDrive Oy
+717000-717FFF     (base 16)		SpinDrive Oy
+				Laserkatu 6
+				Lappeenranta    53850
+				FI
 
 8C-1F-64   (hex)		Vision Systems Safety Tech
 E6F000-E6FFFF     (base 16)		Vision Systems Safety Tech
@@ -26294,6 +26426,48 @@ F00000-F00FFF     (base 16)		GVision Italia S.r.l.
 				southampton  Hampshire   SO16 0BT
 				GB
 
+8C-1F-64   (hex)		Hiwin Mikrosystem Corp.
+3A8000-3A8FFF     (base 16)		Hiwin Mikrosystem Corp.
+				NO 6 JINGKE CENTRAL RD  TAICHUNG CITY TAIWAN 40841
+				TAICHUNG    40841
+				TW
+
+8C-1F-64   (hex)		Breas Medical AB
+9EB000-9EBFFF     (base 16)		Breas Medical AB
+				Företagsvägen 1
+				Mölnlycke    SE-435 33
+				SE
+
+8C-1F-64   (hex)		Quick Algorithm Analytics S.r.l.
+3EF000-3EFFFF     (base 16)		Quick Algorithm Analytics S.r.l.
+				Via Arcivescovo Calabiana 6
+				Milano  Milano  20139
+				IT
+
+8C-1F-64   (hex)		Jonas services, s.r.o.
+EF7000-EF7FFF     (base 16)		Jonas services, s.r.o.
+				Bořivojova 878/35
+				Praha 3    13000
+				CZ
+
+8C-1F-64   (hex)		HEMONA ELECTROACOUSTICS PRIVATE LIMITED
+E84000-E84FFF     (base 16)		HEMONA ELECTROACOUSTICS PRIVATE LIMITED
+				PLOT NO 4R S NO 561 P1TALGAJARDA
+				MAHUVA  Gujarat  364290
+				IN
+
+8C-1F-64   (hex)		Di-Nikko Engineering Co., Ltd.
+632000-632FFF     (base 16)		Di-Nikko Engineering Co., Ltd.
+				697-1, Nemuro
+				Nikko  Tochigi  3212342
+				JP
+
+8C-1F-64   (hex)		CONTROL SYSTEMS Srl
+52F000-52FFFF     (base 16)		CONTROL SYSTEMS Srl
+				Via del Brolo, 14
+				Cremona  CR  26100
+				IT
+
 8C-1F-64   (hex)		Flow Power
 82B000-82BFFF     (base 16)		Flow Power
 				Suite 2, Level 3, 18 - 20 York St
@@ -35030,14 +35204,68 @@ B5D000-B5DFFF     (base 16)		Safie Vietnam Co., Ltd.
 				Hazelwood  MO  63042
 				US
 
-8C-1F-64   (hex)		Private
-649000-649FFF     (base 16)		Private
-
 8C-1F-64   (hex)		Foshan Xizhaode Technology Co., Ltd.
 B38000-B38FFF     (base 16)		Foshan Xizhaode Technology Co., Ltd.
 				Room 708-2, 7th Floor, Building 1, No. 3 Zhanye Road, Honggang Community, Daliang Subdistrict, Shunde District, Foshan City, Guangdong Province
 				Foshan  Guangdong  528300
 				CN
+
+8C-1F-64   (hex)		Sanchar Link Telecom Pvt Ltd
+9F9000-9F9FFF     (base 16)		Sanchar Link Telecom Pvt Ltd
+				3rd Floor, B-108, Okhla Industrial Area, Phase-1
+				Delhi    110020
+				IN
+
+8C-1F-64   (hex)		Clockwork Dog
+F5D000-F5DFFF     (base 16)		Clockwork Dog
+				5-7 Buck Street
+				London    NW1 8NJ
+				GB
+
+8C-1F-64   (hex)		Private
+649000-649FFF     (base 16)		Private
+
+8C-1F-64   (hex)		Superb Optotronics Ltd.
+A37000-A37FFF     (base 16)		Superb Optotronics Ltd.
+				5th Floor, No. 5, Technology Road,
+				HSIN CHU CITY    30078
+				TW
+
+8C-1F-64   (hex)		BRX Sistemas Indústria e Comércio LTDA
+386000-386FFF     (base 16)		BRX Sistemas Indústria e Comércio LTDA
+				Rua Antônio Ovídio Rodrigues, 571 Lote 14A
+				Jundiaí  São Paulo  13213180
+				BR
+
+8C-1F-64   (hex)		Cailabs
+4C8000-4C8FFF     (base 16)		Cailabs
+				1 RUE NICOLAS-JOSEPH CUGNOT, 35000
+				Rennes    35000
+				FR
+
+8C-1F-64   (hex)		Power Electronics Espana, S.L.
+200000-200FFF     (base 16)		Power Electronics Espana, S.L.
+				RONDA DEL CAMP DE AVIACIO, NO. 4 CARRASES INDUSTRIAL ESTATE
+				LLÍRIA   Valencia  46160 
+				ES
+
+8C-1F-64   (hex)		European Engineering & Consultancy Ltd
+339000-339FFF     (base 16)		European Engineering & Consultancy Ltd
+				European Engineering & Consultancy Limited1 Princess CourtHorace Road
+				Kingston upon Thames  Surrey  KT1 2SL
+				GB
+
+8C-1F-64   (hex)		MB connect line GmbH
+C3C000-C3CFFF     (base 16)		MB connect line GmbH
+				Winnettener Strasse 6
+				Dinkelsbuehl  Bavaria  91550
+				DE
+
+8C-1F-64   (hex)		Condor Elektronik Scharco GmbH
+5A5000-5A5FFF     (base 16)		Condor Elektronik Scharco GmbH
+				Tilsiter Str. 8
+				Wuppertal    42277
+				DE
 
 8C-1F-64   (hex)		Mobileye
 D63000-D63FFF     (base 16)		Mobileye
@@ -39070,12 +39298,6 @@ D20000-D20FFF     (base 16)		Rheonics GmbH
 				Leipziger Str. 126
 				Berlin  Berlin  10117
 				DE
-
-70-B3-D5   (hex)		Siemens Industry Software Inc.
-3FE000-3FEFFF     (base 16)		Siemens Industry Software Inc.
-				46871 Bayside Parkway
-				Fremont  CA  94538
-				US
 
 70-B3-D5   (hex)		Amphenol Advanced Sensors
 A9A000-A9AFFF     (base 16)		Amphenol Advanced Sensors
@@ -43721,12 +43943,6 @@ D4B000-D4BFFF     (base 16)		Rax-Tech International
 				Shenzhen  Guangdong  518055
 				CN
 
-8C-1F-64   (hex)		Hubbell Power Systems
-446000-446FFF     (base 16)		Hubbell Power Systems
-				353 Powerville Road
-				Boonton Township  NJ  07005
-				US
-
 8C-1F-64   (hex)		ON LX Limited
 A53000-A53FFF     (base 16)		ON LX Limited
 				68 King William Street
@@ -43738,3 +43954,45 @@ CDE000-CDEFFF     (base 16)		TFE
 				107 Banwol-dongByeongjeom-gu
 				Hwaseong-si  Gyeonggi-do  18384
 				KR
+
+8C-1F-64   (hex)		Hubbell Power Systems
+446000-446FFF     (base 16)		Hubbell Power Systems
+				353 Powerville Road
+				Boonton Township  NJ  07005
+				US
+
+8C-1F-64   (hex)		Eldex Corporation
+7A8000-7A8FFF     (base 16)		Eldex Corporation
+				30 Executive Court
+				Napa  CA  94558
+				US
+
+8C-1F-64   (hex)		Siemens Industry Software Inc.
+EE4000-EE4FFF     (base 16)		Siemens Industry Software Inc.
+				46897 Bayside Parkway
+				Fremont  CA  94538
+				US
+
+8C-1F-64   (hex)		LLC Trikom
+730000-730FFF     (base 16)		LLC Trikom
+				Lenina
+				Perm    614068
+				RU
+
+70-B3-D5   (hex)		Siemens Industry Software Inc.
+3FE000-3FEFFF     (base 16)		Siemens Industry Software Inc.
+				46897 Bayside Parkway
+				Fremont  CA  94538
+				US
+
+8C-1F-64   (hex)		Potter Electric Signal Company
+86D000-86DFFF     (base 16)		Potter Electric Signal Company
+				5757 Phantom Drive
+				Hazelwood  MO  63042
+				US
+
+8C-1F-64   (hex)		OPGAL Systems Ltd.
+5F3000-5F3FFF     (base 16)		OPGAL Systems Ltd.
+				HAROTEM 22
+				Bar Lev Industrial Park, Misgav  Israel  2015600
+				IL

@@ -543,12 +543,12 @@ static int partition_is_luks2_integrity(int part_fd, uint64_t offset, uint64_t s
         sd_json_variant *segments = NULL;
 
         static const sd_json_dispatch_field dispatch_table[] = {
-                { "segments", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, 0, 0 },
+                { "segments", SD_JSON_VARIANT_OBJECT, sd_json_dispatch_variant_noref, 0, 0 },
                 {}
         };
 
         r = sd_json_dispatch(v, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &segments);
-        if (r < 0 || !segments || !sd_json_variant_is_object(segments)) {
+        if (r < 0 || !segments) {
                 log_debug("LUKS JSON header lacks 'segments' information, assuming no integrity.");
                 return 0;
         }
@@ -839,7 +839,7 @@ static int acquire_sig_for_roothash(
         if (r == -ENOMEM)
                 return r;
         if (r < 0)
-                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Failed to parse signature JSON data: %s", STRERROR(r));
+                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Signature JSON data lacks a valid 'rootHash' or 'signature' field: %s", STRERROR(r));
         if (root_hash.iov_len < sizeof(sd_id128_t))
                 return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Root hash field is too short.");
 
@@ -3765,6 +3765,7 @@ static int do_crypt_activate_verity(
 
 done:
         (void) pcrextend_verity_now(
+                        "verity",
                         name,
                         &verity->root_hash,
                         measure_signature ? &verity->root_hash_sig : NULL);
@@ -3773,21 +3774,16 @@ done:
 
 static usec_t verity_timeout(void) {
         usec_t t = 100 * USEC_PER_MSEC;
-        const char *e;
         int r;
 
         /* On slower machines, like non-KVM vm, setting up device may take a long time.
          * Let's make the timeout configurable. */
 
-        e = getenv("SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC");
-        if (!e)
-                return t;
-
-        r = parse_sec(e, &t);
-        if (r < 0)
+        r = secure_getenv_usec("SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC", &t);
+        if (r < 0 && r != -ENXIO)
                 log_debug_errno(r,
                                 "Failed to parse timeout specified in $SYSTEMD_DISSECT_VERITY_TIMEOUT_SEC, "
-                                "using the default timeout (%s).",
+                                "using the default timeout (%s), ignoring: %m",
                                 FORMAT_TIMESPAN(t, USEC_PER_MSEC));
 
         return t;

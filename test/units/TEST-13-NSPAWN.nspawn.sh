@@ -216,7 +216,7 @@ testcase_sanity() {
     # --uid=
     # "Fake" getent passwd's bare minimum, so we don't have to pull it in
     # with all the DSO shenanigans
-    cat >"$root/bin/getent" <<\EOF
+    cat >"$root/bin/getent" <<'EOF'
 #!/usr/bin/env bash
 
 if [[ $# -eq 0 ]]; then
@@ -453,6 +453,17 @@ testcase_restrict_address_families() {
                    --restrict-address-families=netlink \
                    ip link show lo
 
+    # An empty RestrictAddressFamilies= in a .nspawn file overrides the command line with --settings=override.
+    mkdir -p /run/systemd/nspawn/
+    echo -ne "[Exec]\nRestrictAddressFamilies=\n" >/run/systemd/nspawn/restrict-af.nspawn
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --machine=restrict-af \
+                   --settings=override \
+                   --restrict-address-families=unix,inet \
+                   ip link show lo
+    rm -f /run/systemd/nspawn/restrict-af.nspawn
+
     rm -fr "$root"
 }
 
@@ -588,7 +599,7 @@ Port=81:8181
 Port=tcp:60
 Port=udp:60:61
 EOF
-    cat >"$root/entrypoint.sh" <<\EOF
+    cat >"$root/entrypoint.sh" <<'EOF'
 #!/usr/bin/env bash
 set -ex
 
@@ -635,7 +646,7 @@ ip link | grep iv-sd-ipvlan1@
 ip link | grep my-ipvlan2@
 EOF
     if [[ -n "${wlan_names:-}" ]]; then
-        cat >>"$root/entrypoint.sh" <<\EOF
+        cat >>"$root/entrypoint.sh" <<'EOF'
 ip link | grep wlan0
 ip link | grep wl-renamed1
 EOF
@@ -711,7 +722,7 @@ LoadCredential=cred.unnormalized:/tmp/../tmp/cred.path
 [Files]
 ${COVERAGE_BUILD_DIR:+"Bind=$COVERAGE_BUILD_DIR"}
 EOF
-    cat >"$root/creds.sh" <<\EOF
+    cat >"$root/creds.sh" <<'EOF'
 #!/usr/bin/env bash
 set -ex
 
@@ -1015,6 +1026,104 @@ testcase_norbind() {
     rm -fr "$root" /tmp/binddir/
 }
 
+testcase_pivot_root() {
+    local root out
+
+    root="$(mktemp -d /var/lib/machines/TEST-13-NSPAWN.pivot-root.XXX)"
+    create_dummy_container "$root"
+    create_dummy_container "$root/sub"
+    touch "$root/outer-marker" "$root/sub/inner-marker"
+    mkdir -p "$root/sub/oldroot" "$root/sub/old"
+
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --pivot-root=/sub \
+                   bash -xec 'test -e /inner-marker; test ! -e /outer-marker'
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --pivot-root=/sub:/oldroot \
+                   bash -xec 'test -e /inner-marker; test -e /oldroot/outer-marker'
+
+    # Symlinks in the paths must be resolved within the container tree, and never escape it
+    ln -s / "$root/escape"
+    ln -s / "$root/sub/oldlink"
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --pivot-root=/escape/sub \
+                   bash -xec 'test -e /inner-marker; test ! -e /outer-marker'
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --pivot-root=/escape/sub:/oldlink/old \
+                   bash -xec 'test -e /inner-marker; test -e /old/outer-marker'
+    # Same for relative symlinks that try to climb out via ".."
+    ln -s ../../.. "$root/up"
+    ln -s .. "$root/sub/uplink"
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --pivot-root=/up/sub:/uplink/old \
+                   bash -xec 'test -e /inner-marker; test -e /old/outer-marker'
+
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/nonexistent true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Failed to open directory .*/nonexistent" "$out"
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/nonexistent true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Failed to resolve '/nonexistent' below '/sub'" "$out"
+    # Both must be directories
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/outer-marker true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Failed to open directory .*/outer-marker" "$out"
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/inner-marker true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Failed to resolve '/inner-marker' below '/sub'" "$out"
+    # The old root must not be the new root itself
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/ true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "resolves to the new root directory" "$out"
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub:/oldlink true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "resolves to the new root directory" "$out"
+    # None of the pivots above, successful or refused, may leave the temporary directory behind. Note
+    # that the refusals all happen before it is created, so this does not cover cleanup after a failure
+    # once the new root is mounted there, which cannot easily be triggered from here.
+    (! ls -d /tmp/nspawn-pivot-* 2>/dev/null)
+
+    # The /usr/ check in non-boot mode must look at the new root too
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/sub/oldroot true 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Directory .*/sub/oldroot doesn't look like it has an OS tree" "$out"
+
+    # The OS tree check in --boot mode must look at the new root within the container tree too
+    mkdir -p "$root/noos/usr"
+    ln -s "$root/sub" "$root/hostlink"
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/noos --boot 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "os-release file is missing" "$out"
+    if out="$(SYSTEMD_LOG_TARGET=console systemd-nspawn --register=no --directory="$root" --pivot-root=/hostlink --boot 2>&1)"; then
+        echo "$out"
+        exit 1
+    fi
+    assert_in "Failed to open directory .*/hostlink" "$out"
+
+    rm -fr "$root"
+}
+
 rootidmap_cleanup() {
     local dir="${1:?}"
 
@@ -1089,7 +1198,7 @@ testcase_owneridmap() {
     # --uid=
     # "Fake" getent passwd's bare minimum, so we don't have to pull it in
     # with all the DSO shenanigans
-    cat >"$root/bin/getent" <<\EOF
+    cat >"$root/bin/getent" <<'EOF'
 #!/usr/bin/env bash
 
 if [[ $# -eq 0 ]]; then
@@ -1233,7 +1342,7 @@ testcase_socket_activation() {
     socket2="/run/TEST-13-NSPAWN-socket-activation-2.sock"
     rm -f "$socket1" "$socket2"
 
-    cat >"$entrypoint" <<\EOF
+    cat >"$entrypoint" <<'EOF'
 #!/usr/bin/env bash
 set -ex
 
@@ -1334,7 +1443,7 @@ testcase_os_release() {
     root="$(mktemp -d /var/lib/machines/TEST-13-NSPAWN.os-release.XXX)"
     create_dummy_container "$root"
     entrypoint="$root/entrypoint.sh"
-    cat >"$entrypoint" <<\EOF
+    cat >"$entrypoint" <<'EOF'
 #!/usr/bin/env bash
 set -ex
 

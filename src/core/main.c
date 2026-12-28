@@ -1669,7 +1669,7 @@ static int bump_unix_max_dgram_qlen(void) {
         unsigned long v;
         int r;
 
-        /* Let's bump the net.unix.max_dgram_qlen sysctl. The kernel default of 16 is simply too low. We set
+        /* Let's bump the net.unix.max_dgram_qlen sysctl. The kernel default of 10 is simply too low. We set
          * the value really really early during boot, so that it is actually applied to all our sockets,
          * including the $NOTIFY_SOCKET one. */
 
@@ -3743,10 +3743,6 @@ static int run_systemd(int argc, char *argv[]) {
                 if (r < 0)
                         log_warning_errno(r, "Failed to redirect standard streams to /dev/null, ignoring: %m");
 
-                /* Load the kernel modules early. */
-                if (!skip_setup)
-                        (void) kmod_setup();
-
                 /* Mount /proc, /sys and friends, so that /proc/cmdline and /proc/$PID/fd is available. */
                 r = mount_setup(loaded_policy, skip_setup);
                 if (r < 0) {
@@ -3756,6 +3752,11 @@ static int run_systemd(int argc, char *argv[]) {
 
                 /* The efivarfs is now mounted, let's lock down the system token. */
                 lock_down_efi_variables();
+
+                /* Load the kernel modules early. This must be done after efivarfs is mounted, as some
+                 * conditions check EFI variables, e.g. efi_has_tpm2(). */
+                if (!skip_setup)
+                        (void) kmod_setup();
 
         } else {
                 /* Running as user instance */

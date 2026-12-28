@@ -26,9 +26,7 @@ ADDITIONAL_TARGET_DEPS=(
     libfido2-dev
     libp11-kit-dev
     libpwquality-dev
-    libqrencode-dev
     libssl-dev
-    libtss2-dev
     libxkbcommon-dev
     libzstd-dev
 )
@@ -60,6 +58,15 @@ fi
 if [[ -n "$CROSS_ARCH" ]]; then
     ADDITIONAL_DEPS+=(crossbuild-essential-$CROSS_ARCH)
 fi
+
+# Ubuntu does not provide these for i386
+if [[ "$CROSS_ARCH" != i386 ]]; then
+    ADDITIONAL_TARGET_DEPS+=(
+        libqrencode-dev
+        libtss2-dev
+    )
+fi
+
 # Append :<arch> to the packages so they get installed for the target
 ADDITIONAL_DEPS+=("${ADDITIONAL_TARGET_DEPS[@]/%/${CROSS_ARCH:+:$CROSS_ARCH}}")
 
@@ -85,6 +92,7 @@ for phase in "${PHASES[@]}"; do
             apt-get -y update
             apt-get -y build-dep systemd ${CROSS_ARCH:+--host-architecture=$CROSS_ARCH}
             apt-get -y install "${ADDITIONAL_DEPS[@]}"
+
             pip3 install -r .github/workflows/requirements.txt --require-hashes --break-system-packages
 
             # Make sure the build dir is accessible even when drop privileges, otherwise the unprivileged
@@ -97,6 +105,11 @@ for phase in "${PHASES[@]}"; do
             bpftool_dir=$(dirname "$(find /usr/lib/linux-tools/ /usr/lib/linux-tools-* -name 'bpftool' -perm /u=x 2>/dev/null | sort -r | head -n1)")
             if [ -n "$bpftool_dir" ]; then
                 export PATH="$bpftool_dir:$PATH"
+            fi
+
+            if [[ "$CROSS_ARCH" == armhf ]] && ! /lib/ld-linux-armhf.so.3 --version >/dev/null; then
+                echo "::warning::Cannot run armhf unit tests: this runner cannot execute 32-bit ARM binaries, skipping."
+                exit 0
             fi
 
             if [[ "$phase" =~ ^RUN_CLANG ]]; then
@@ -155,6 +168,11 @@ for phase in "${PHASES[@]}"; do
             bpftool_dir=$(dirname "$(find /usr/lib/linux-tools/ /usr/lib/linux-tools-* -name 'bpftool' -perm /u=x 2>/dev/null | sort -r | head -n1)")
             if [ -n "$bpftool_dir" ]; then
                 export PATH="$bpftool_dir:$PATH"
+            fi
+
+            if [[ "$CROSS_ARCH" == armhf ]] && ! /lib/ld-linux-armhf.so.3 --version >/dev/null; then
+                echo "::warning::Cannot run armhf unit tests: this runner cannot execute 32-bit ARM binaries, skipping."
+                exit 0
             fi
 
             MESON_ARGS=(--optimization=1)

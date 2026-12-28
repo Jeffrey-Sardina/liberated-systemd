@@ -157,7 +157,7 @@ option('user-path', type : 'string',
        description : '$PATH to use for user sessions')
 option('www-target', type : 'string',
        description : 'the address and dir to upload docs too',
-       value : 'www.freedesktop.org:/srv/www.freedesktop.org/www/software/systemd')
+       value : 'annarchy.freedesktop.org:/srv/www.freedesktop.org/www/software/systemd')
 
 # Enablement and installation of components
 option('analyze', type: 'boolean', value: true,
@@ -591,6 +591,8 @@ option('sbat-distro-version', type : 'string',
        description : 'SBAT distribution package version, e.g. 248-7.fc34')
 option('sbat-distro-url', type : 'string',
        description : 'SBAT distribution URL, e.g. https://src.fedoraproject.org/rpms/systemd')
+option('efi-secondary-arch', type : 'feature',
+       description : 'Build for secondary EFI architecture too')
 option('efi-color-normal', type : 'string', value : 'lightgray,black',
        description : 'general boot loader color in "foreground,background" form, see constants from eficon.h')
 option('efi-color-entry', type : 'string', value : 'lightgray,black',
@@ -603,6 +605,8 @@ option('efi-stub-extra-sections', type : 'integer', value : 512,
        description : 'minimum number of sections to keep free in stub PE header')
 option('efi-addon-extra-sections', type : 'integer', value : 15,
        description : 'minimum number of sections to keep free in addon PE header')
+option('efi-coverage', type : 'boolean', value : false,
+       description : 'gcov instrumentation for the EFI binaries, the .gcda files are written to the ESP at exit')
 
 option('bashcompletiondir', type : 'string',
        description : 'directory for bash completion scripts ["no" disables]')

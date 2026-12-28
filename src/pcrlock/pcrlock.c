@@ -1168,8 +1168,8 @@ static int event_log_record_parse_json(EventLogRecord *record, sd_json_variant *
         int r;
 
         static const sd_json_dispatch_field dispatch_table[] = {
-                { "pcr",          SD_JSON_VARIANT_UNSIGNED,      sd_json_dispatch_uint64,        voffsetof(p, pcr),          0                 },
-                { "nv_index",     SD_JSON_VARIANT_UNSIGNED,      sd_json_dispatch_uint64,        voffsetof(p, nv_index),     0                 },
+                { "pcr",          SD_JSON_VARIANT_UNSIGNED,      sd_json_dispatch_uint64,        voffsetof(p, pcr),          SD_JSON_STRICT    },
+                { "nv_index",     SD_JSON_VARIANT_UNSIGNED,      sd_json_dispatch_uint64,        voffsetof(p, nv_index),     SD_JSON_STRICT    },
                 { "digests",      SD_JSON_VARIANT_ARRAY,         sd_json_dispatch_variant_noref, voffsetof(p, digests),      SD_JSON_MANDATORY },
                 { "content_type", SD_JSON_VARIANT_STRING,        sd_json_dispatch_const_string,  voffsetof(p, content_type), 0                 },
                 { "content",      _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(p, content),      0                 },
@@ -1598,10 +1598,19 @@ static int event_log_record_validate_hash_firmware(
                 /* Here the extended hash value is the hash value of the variable data (i.e. excluding the
                  * name).
                  *
-                 * Note: we already checked the general validity of the UEFI_VARIABLE_DATA structure, hence
-                 * no need to do so again. */
+                 * Validate the name bounds here too, since --raw-description skips parsing the variable
+                 * data. */
 
-                assert(record->firmware_payload_size >= offsetof(UEFI_VARIABLE_DATA, unicodeName));
+                if (record->event_payload_valid == EVENT_PAYLOAD_VALID_NO)
+                        return 1;
+
+                if (record->firmware_payload_size < offsetof(UEFI_VARIABLE_DATA, unicodeName) ||
+                    vdata->unicodeNameLength > (record->firmware_payload_size - offsetof(UEFI_VARIABLE_DATA, unicodeName)) / 2) {
+                        log_debug("EFI variable payload malformed, marking invalid.");
+                        record->event_payload_valid = EVENT_PAYLOAD_VALID_NO;
+                        return 1;
+                }
+
                 skip = offsetof(UEFI_VARIABLE_DATA, unicodeName) + vdata->unicodeNameLength * 2;
 
                 assert(record->firmware_payload_size >= skip);
@@ -1893,7 +1902,7 @@ static int event_log_add_component_file(EventLog *el, EventLogComponent *compone
         };
 
         static const sd_json_dispatch_field dispatch_table[] = {
-                { "records", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, 0, 0 },
+                { "records", SD_JSON_VARIANT_ARRAY, sd_json_dispatch_variant_noref, 0, 0 },
                 {}
         };
 
@@ -1903,31 +1912,24 @@ static int event_log_add_component_file(EventLog *el, EventLogComponent *compone
                 return 0;
         }
 
-        if (records) {
-                sd_json_variant *rj;
+        sd_json_variant *rj;
 
-                if (!sd_json_variant_is_array(records)) {
-                        log_warning("Component records field of file %s is not an array, ignoring.", path);
-                        return 0;
-                }
+        JSON_VARIANT_ARRAY_FOREACH(rj, records) {
+                _cleanup_(event_log_record_freep) EventLogRecord *record = NULL;
 
-                JSON_VARIANT_ARRAY_FOREACH(rj, records) {
-                        _cleanup_(event_log_record_freep) EventLogRecord *record = NULL;
+                if (!GREEDY_REALLOC(variant->records, variant->n_records+1))
+                        return log_oom();
 
-                        if (!GREEDY_REALLOC(variant->records, variant->n_records+1))
-                                return log_oom();
+                record = event_log_record_new(el);
+                if (!record)
+                        return log_oom();
 
-                        record = event_log_record_new(el);
-                        if (!record)
-                                return log_oom();
+                r = event_log_record_parse_json(record, rj);
+                if (r < 0)
+                        return r;
 
-                        r = event_log_record_parse_json(record, rj);
-                        if (r < 0)
-                                return r;
-
-                        record->owning_component_variant = variant;
-                        variant->records[variant->n_records++] = TAKE_PTR(record);
-                }
+                record->owning_component_variant = variant;
+                variant->records[variant->n_records++] = TAKE_PTR(record);
         }
 
         component->variants[component->n_variants++] = TAKE_PTR(variant);

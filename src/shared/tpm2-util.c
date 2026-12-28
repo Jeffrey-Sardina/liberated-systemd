@@ -2203,9 +2203,10 @@ static const char* const ek_template_names[_TPM2_EK_TEMPLATE_MAX] = {
 };
 
 /* Acquires the udev device for the TPM this context is connected to, so that hwdb properties can be
- * queried. Returns 1 on success, 0 if no device is available (i.e. not using the 'device' TCTI), or < 0 on
- * error. */
+ * queried. Returns 1 on success, 0 if no device is available (i.e. not using the 'device' TCTI), -EAGAIN if
+ * udevd is running but hasn't processed the device yet, or < 0 on other errors. */
 static int tpm2_context_get_device(Tpm2Context *c, sd_device **ret) {
+        _cleanup_(sd_device_unrefp) sd_device *d = NULL;
         int r;
 
         assert(c);
@@ -2223,10 +2224,30 @@ static int tpm2_context_get_device(Tpm2Context *c, sd_device **ret) {
                 return 0;
         }
 
-        r = sd_device_new_from_devname(ret, c->tcti_param);
+        r = sd_device_new_from_devname(&d, c->tcti_param);
         if (r < 0)
                 return log_debug_errno(r, "Failed to acquire udev entry for device '%s': %m", c->tcti_param);
 
+        /* Until udev has processed the device, it has no entry in the udev database, so all its udev
+         * properties look unset. Don't mistake that for them really being unset if udevd is running. Without
+         * udevd (e.g. in containers), there is no udev database at all. Once the entry exists, its
+         * properties are final, hence there is no need to wait for ID_PROCESSING= to go away, like
+         * device_is_processed() does. */
+        r = sd_device_get_is_initialized(d);
+        if (r < 0)
+                return log_device_debug_errno(d, r, "Failed to check whether udev has processed '%s': %m", c->tcti_param);
+        if (r == 0) {
+                r = udev_is_running();
+                if (r < 0)
+                        return log_device_debug_errno(d, r, "Failed to check whether udevd is running: %m");
+                if (r > 0)
+                        return log_device_debug_errno(d, SYNTHETIC_ERRNO(EAGAIN),
+                                                      "udev has not processed '%s' yet, cannot query its udev properties.", c->tcti_param);
+
+                log_device_debug(d, "udevd is not running, assuming '%s' has no udev properties.", c->tcti_param);
+        }
+
+        *ret = TAKE_PTR(d);
         return 1;
 }
 
@@ -2234,8 +2255,9 @@ static int tpm2_context_get_device(Tpm2Context *c, sd_device **ret) {
  * have any provisioned EK certificate. The listed order has no meaning: we always use our own order of
  * preference (see ek_template_preferences[] below). Unknown identifiers are ignored. If the property is set,
  * it takes precedence over any EK certificates, which are then ignored entirely. Returns 1 if the property
- * is set, with the supported profiles as a bitmask in ret, 0 if the property is not set or the udev device
- * cannot be acquired, with ret set to 0, or < 0 on error. */
+ * is set, with the supported profiles as a bitmask in ret, 0 if the property is not set or the TPM is not
+ * accessed via a device, with ret set to 0, or < 0 on error, including -EAGAIN if udev hasn't processed the
+ * device yet. */
 static int tpm2_get_hwdb_ek_templates(Tpm2Context *c, uint32_t *ret) {
         int r;
 
@@ -2247,7 +2269,7 @@ static int tpm2_get_hwdb_ek_templates(Tpm2Context *c, uint32_t *ret) {
         _cleanup_(sd_device_unrefp) sd_device *d = NULL;
         r = tpm2_context_get_device(c, &d);
         if (r <= 0)
-                return 0;
+                return r;
 
         const char *v;
         r = sd_device_get_property_value(d, "TPM2_EK_TEMPLATES", &v);
@@ -2861,6 +2883,16 @@ int tpm2_check_ek_is_default_primary(
         return 1;
 }
 
+static bool tpm2_handles_contain(const TPM2_HANDLE *handles, size_t n_handles, TPM2_HANDLE handle) {
+        assert(handles || n_handles == 0);
+
+        FOREACH_ARRAY(h, handles, n_handles)
+                if (*h == handle)
+                        return true;
+
+        return false;
+}
+
 /* Looks for an EK that was pre-provisioned by the platform at one of the profile specific persistent
  * handles (see ek_persistent_handles[] above), in our order of preference, mirroring what
  * tpm2_get_or_create_ek() does when creating a new EK. If TPM2_EK_TEMPLATES= is set in hwdb, only the handles
@@ -2892,6 +2924,18 @@ static int tpm2_find_preprovisioned_ek(
         if (n_handles == 0)
                 return 0;
 
+        /* Only query the udev database if one of the profile specific handles is populated. An EK we
+         * persisted ourselves at TPM2_EK_HANDLE doesn't need it, and udev might not have processed the
+         * device yet. */
+        bool any_populated = false;
+        FOREACH_ELEMENT(h, ek_persistent_handles)
+                if (*h != 0 && tpm2_handles_contain(handles, n_handles, *h)) {
+                        any_populated = true;
+                        break;
+                }
+        if (!any_populated)
+                return 0;
+
         uint32_t hwdb_profiles;
         r = tpm2_get_hwdb_ek_templates(c, &hwdb_profiles);
         if (r < 0)
@@ -2908,13 +2952,7 @@ static int tpm2_find_preprovisioned_ek(
                 if (index == 0) /* RSA 2048 (L-1), see above. */
                         continue;
 
-                bool populated = false;
-                for (size_t j = 0; j < n_handles; j++)
-                        if (handles[j] == index) {
-                                populated = true;
-                                break;
-                        }
-                if (!populated)
+                if (!tpm2_handles_contain(handles, n_handles, index))
                         continue;
 
                 _cleanup_(Esys_Freep) TPM2B_PUBLIC *public = NULL;
@@ -5328,25 +5366,23 @@ static int find_signature(
         /* Now iterate through all signatures known for this bank */
         JSON_VARIANT_ARRAY_FOREACH(i, b) {
                 _cleanup_free_ void *fpj_data = NULL, *polj_data = NULL;
-                const char *refj_data = NULL;
                 struct {
                         sd_json_variant *pcrs;
                         sd_json_variant *pkfp;
-                        sd_json_variant *ref;
+                        const char *ref;
                         sd_json_variant *pol;
                         sd_json_variant *sig;
                 } e = {};
-                sd_json_variant *maskj, *fpj, *sigj, *polj, *refj;
                 size_t fpj_size, polj_size;
                 uint32_t parsed_mask;
 
                 /* The fields are decoded below in order, and only as far as the entry matches */
                 static const sd_json_dispatch_field dispatch_table[] = {
-                        { "pcrs", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pcrs), 0 },
-                        { "pkfp", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pkfp), 0 },
-                        { "ref",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, ref),  0 },
-                        { "pol",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pol),  0 },
-                        { "sig",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, sig),  0 },
+                        { "pcrs", SD_JSON_VARIANT_ARRAY,  sd_json_dispatch_variant_noref, voffsetof(e, pcrs), 0 },
+                        { "pkfp", SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, pkfp), 0 },
+                        { "ref",  SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,  voffsetof(e, ref),  0 },
+                        { "pol",  SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, pol),  0 },
+                        { "sig",  SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, sig),  0 },
                         {}
                 };
 
@@ -5358,11 +5394,10 @@ static int find_signature(
                         return log_debug_errno(r, "Failed to parse bank data element: %m");
 
                 /* Check if the PCR mask matches our expectations */
-                maskj = e.pcrs;
-                if (!maskj)
+                if (!e.pcrs)
                         continue;
 
-                r = tpm2_parse_pcr_json_array(maskj, &parsed_mask);
+                r = tpm2_parse_pcr_json_array(e.pcrs, &parsed_mask);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to parse JSON PCR mask");
 
@@ -5370,34 +5405,25 @@ static int find_signature(
                         continue; /* Not for this PCR mask */
 
                 /* Then check if this is for the public key we operate with */
-                fpj = e.pkfp;
-                if (!fpj)
+                if (!e.pkfp)
                         continue;
 
-                r = sd_json_variant_unhex(fpj, &fpj_data, &fpj_size);
+                r = sd_json_variant_unhex(e.pkfp, &fpj_data, &fpj_size);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to decode fingerprint in JSON data: %m");
 
                 if (memcmp_nn(fp, fp_size, fpj_data, fpj_size) != 0)
                         continue; /* Not for this public key */
 
-                refj = e.ref;
-                if (refj) {
-                        refj_data = sd_json_variant_string(refj);
-                        if (!refj_data)
-                                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Policy reference is not a string.");
-                }
-
-                if (!streq_ptr(policy_ref, refj_data))
+                if (!streq_ptr(policy_ref, e.ref))
                         continue;
 
                 /* Finally, check if this is for the PCR policy we expect this to be */
-                polj = e.pol;
-                if (!polj)
+                if (!e.pol)
                         continue;
 
                 if (policy) {
-                        r = sd_json_variant_unhex(polj, &polj_data, &polj_size);
+                        r = sd_json_variant_unhex(e.pol, &polj_data, &polj_size);
                         if (r < 0)
                                 return log_debug_errno(r, "Failed to decode policy hash JSON data: %m");
 
@@ -5406,14 +5432,13 @@ static int find_signature(
                 }
 
                 /* This entry matches all our expectations, now return the signature included in it */
-                sigj = e.sig;
-                if (!sigj)
+                if (!e.sig)
                         continue;
 
                 if (!ret_signature)
                         return 0;
 
-                return sd_json_variant_unbase64(sigj, ret_signature, ret_signature_size);
+                return sd_json_variant_unbase64(e.sig, ret_signature, ret_signature_size);
         }
 
         return log_debug_errno(SYNTHETIC_ERRNO(ENOSTR), "Couldn't find signature for this PCR bank, PCR index and public key.");
@@ -8235,11 +8260,17 @@ int tpm2_unseal(Tpm2Context *c,
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Number of provided known policy hashes (%zu) does not match policy requirements (%zu or 0).", n_known_policy_hash, n_shards);
 
         /* Older code did not save the pcr_bank, and unsealing needed to detect the best pcr bank to use,
-         * so we need to handle that legacy situation. Use the legacy variant, which only ever picks SHA256 or SHA1. */
+         * so we need to handle that legacy situation. Use the legacy variant, which only ever picks SHA256 or SHA1.
+         * Enrollments without PCRs don't save the bank either. For them the bank does not enter the policy, so
+         * skip the detection, which fails if the firmware reports neither SHA256 nor SHA1, e.g. only SHA384. */
         if (pcr_bank == UINT16_MAX) {
-                r = tpm2_get_best_pcr_bank_legacy(c, hash_pcr_mask|pubkey_pcr_mask, &pcr_bank);
-                if (r < 0)
-                        return r;
+                if ((hash_pcr_mask|pubkey_pcr_mask) == 0)
+                        pcr_bank = 0;
+                else {
+                        r = tpm2_get_best_pcr_bank_legacy(c, hash_pcr_mask|pubkey_pcr_mask, &pcr_bank);
+                        if (r < 0)
+                                return r;
+                }
         }
 
         _cleanup_(tpm2_handle_freep) Tpm2Handle *primary_handle = NULL;
@@ -9357,6 +9388,20 @@ int tpm2_find_device_auto(char **ret) {
         if (r < 0)
                 return r;
 
+        /* $SYSTEMD_TPM2_DEVICE takes precedence, as in tpm2_context_new(). It may also select a TPM2 that
+         * is not a device node, such as a software TPM via the "swtpm" TCTI. If it is empty, no device is
+         * returned, and tpm2_context_new() lets tpm2-tss pick one. */
+        const char *e = secure_getenv("SYSTEMD_TPM2_DEVICE");
+        if (e) {
+                /* A device node that did not show up yet is reported like a missing TPM2, so that the
+                 * callers wait for it */
+                const char *node = path_is_absolute(e) ? e : startswith(e, "device:");
+                if (node && path_is_absolute(node) && access(node, F_OK) < 0 && errno == ENOENT)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENODEV), "TPM2 device %s not found.", node);
+
+                return strdup_to(ret, empty_to_null(e));
+        }
+
         d = opendir("/sys/class/tpmrm");
         if (!d) {
                 log_debug_errno(errno, "Failed to open %s: %m", "/sys/class/tpmrm");
@@ -10382,12 +10427,6 @@ int tpm2_nvpcr_initialize(
         assert(c);
         assert(name);
 
-        r = tpm2_context_can_nvindex(c);
-        if (r < 0)
-                return r;
-        if (r == 0)
-                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "TPM2 device does not support NvPCRs, not initializing.");
-
         _cleanup_(nvpcr_data_done) NvPCRData p = {};
         r = nvpcr_data_load(name, &p);
         if (r < 0)
@@ -10408,6 +10447,14 @@ int tpm2_nvpcr_initialize(
                 log_debug("NvPCR '%s' is already initialized.", name);
                 return 0;
         }
+
+        /* Only check this once we know the NvPCR needs to be initialized, since it needs the udev properties
+         * of the TPM2 device, and udev might not have processed it yet. */
+        r = tpm2_context_can_nvindex(c);
+        if (r < 0)
+                return r;
+        if (r == 0)
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "TPM2 device does not support NvPCRs, not initializing.");
 
         /* Both kinds of init policy can only be satisfied while PCR 11 is in its initrd state. */
         if (!in_initrd())

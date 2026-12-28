@@ -266,6 +266,7 @@ static char **arg_bind_user_groups = NULL;
 static bool arg_suppress_sync = false;
 static Set *arg_restrict_address_families = NULL;
 static bool arg_restrict_address_families_is_allowlist = false;
+static bool arg_restrict_address_families_set = false;
 static char *arg_settings_filename = NULL;
 static Architecture arg_architecture = _ARCHITECTURE_INVALID;
 static ImagePolicy *arg_image_policy = NULL;
@@ -1092,6 +1093,7 @@ static int parse_argv(int argc, char *argv[]) {
                         if (r < 0)
                                 return log_error_errno(r, "Failed to parse --restrict-address-families= argument: %s", opts.arg);
 
+                        arg_restrict_address_families_set = true;
                         arg_settings_mask |= SETTING_RESTRICT_ADDRESS_FAMILIES;
                         break;
 
@@ -3910,25 +3912,32 @@ static DissectImageFlags determine_dissect_image_flags(void) {
 }
 
 static int verify_directory_os_tree(const char *root) {
-        _cleanup_free_ char *p = NULL, *shown = NULL;
+        _cleanup_free_ char *shown = NULL;
+        _cleanup_close_ int fd = -EBADF;
         int r;
 
         assert(root);
         assert(arg_directory);
 
+        shown = path_join(arg_directory, arg_pivot_root_new);
+        if (!shown)
+                return log_oom();
+
+        /* Resolve the pivot root directory within the container tree, so that symlinks in the image
+         * cannot make us look at anything outside of it. */
+        r = chase(empty_to_root(arg_pivot_root_new), root, CHASE_PREFIX_ROOT|CHASE_MUST_BE_DIRECTORY,
+                  /* ret_path= */ NULL, &fd);
+        if (r < 0)
+                return log_error_errno(r, "Failed to open directory %s: %m", shown);
+
         if (arg_start_mode == START_BOOT) {
                 int check_os_release;
-
-                p = path_join(root, arg_pivot_root_new);
-                shown = path_join(arg_directory, arg_pivot_root_new);
-                if (!p || !shown)
-                        return log_oom();
 
                 check_os_release = getenv_bool("SYSTEMD_NSPAWN_CHECK_OS_RELEASE");
                 if (check_os_release < 0 && check_os_release != -ENXIO)
                         return log_error_errno(check_os_release, "Failed to parse $SYSTEMD_NSPAWN_CHECK_OS_RELEASE: %m");
 
-                r = path_is_os_tree(p);
+                r = fd_is_os_tree(fd);
                 if (r < 0)
                         return log_error_errno(r, "Unable to determine if %s looks like an OS root directory: %m", shown);
                 if (r == 0 && check_os_release == 0)
@@ -3937,15 +3946,11 @@ static int verify_directory_os_tree(const char *root) {
                         return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
                                                "Directory %s doesn't look like an OS root directory (os-release file is missing). Refusing.", shown);
         } else {
-                p = path_join(root, arg_pivot_root_new, "/usr/");
-                if (!p)
-                        return log_oom();
-
-                r = access_nofollow(p, F_OK);
-                if (r == -ENOENT)
-                        return log_error_errno(r, "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", arg_directory);
+                r = chaseat(fd, fd, "usr", CHASE_MUST_BE_DIRECTORY, /* ret_path= */ NULL, /* ret_fd= */ NULL);
+                if (IN_SET(r, -ENOENT, -ENOTDIR))
+                        return log_error_errno(r, "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", shown);
                 if (r < 0)
-                        return log_error_errno(r, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", arg_directory);
+                        return log_error_errno(r, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", shown);
         }
 
         return 0;
@@ -5253,9 +5258,10 @@ static int merge_settings(Settings *settings, const char *path) {
                 arg_suppress_sync = settings->suppress_sync;
 
         if (!FLAGS_SET(arg_settings_mask, SETTING_RESTRICT_ADDRESS_FAMILIES) &&
-            (settings->restrict_address_families || settings->restrict_address_families_is_allowlist)) {
+            settings->restrict_address_families_set) {
                 set_free_and_replace(arg_restrict_address_families, settings->restrict_address_families);
                 arg_restrict_address_families_is_allowlist = settings->restrict_address_families_is_allowlist;
+                arg_restrict_address_families_set = true;
         }
 
         if (!FLAGS_SET(arg_settings_mask, SETTING_CREDENTIALS)) {
@@ -6420,9 +6426,9 @@ static int run(int argc, char *argv[]) {
         if (r < 0)
                 goto finish;
 
-        if (!FLAGS_SET(arg_settings_mask, SETTING_RESTRICT_ADDRESS_FAMILIES) && !arg_restrict_address_families)
+        if (!arg_restrict_address_families_set)
                 log_notice("Note: in a future version of systemd-nspawn the default set of permitted socket address"
-                           " families will be restricted to AF_INET, AF_INET6 and AF_UNIX."
+                           " families will be restricted to AF_INET, AF_INET6, AF_UNIX, AF_NETLINK, and AF_PACKET."
                            " Use --restrict-address-families= to configure the set of permitted socket address"
                            " families, or set RestrictAddressFamilies= in a .nspawn file.");
 
@@ -6887,15 +6893,6 @@ static int run(int argc, char *argv[]) {
                         r = log_oom();
                         goto finish;
                 }
-
-                union sockaddr_union sa;
-                r = sockaddr_un_set_path(&sa.un, socket_path);
-                if (r < 0) {
-                        log_error_errno(r, "Failed to set AF_UNIX path to '%s': %m", socket_path);
-                        goto finish;
-                }
-
-                (void) sockaddr_un_unlink(&sa.un);
 
                 r = fork_journal_remote(
                                 socket_path,

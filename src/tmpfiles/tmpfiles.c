@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "sd-json.h"
+#include "sd-messages.h"
 #include "sd-path.h"
 
 #include "acl-util.h"
@@ -1009,6 +1010,16 @@ static int fd_set_perms(
 
         do_chmod = ((new_mode ^ st->st_mode) & 07777) != 0;
 
+        if (!S_ISLNK(st->st_mode) && mode_has_negative_permissions(new_mode)) {
+                /* Unlike log_warning(), log_struct() doesn't split on newlines, hence escape the path. */
+                _cleanup_free_ char *escaped = cescape(path);
+
+                log_struct(LOG_WARNING,
+                           LOG_MESSAGE("Unsupported negative group permissions %04o on '%s'.",
+                                       new_mode, strna(escaped)),
+                           LOG_MESSAGE_ID(SD_MESSAGE_NEGATIVE_PERMISSIONS_STR));
+        }
+
         if (do_chmod && do_chown) {
                 /* Before we issue the chmod() let's reduce the access mode to the common bits of the old and
                  * the new mode. That way there's no time window where the file exists under the old owner
@@ -1423,6 +1434,15 @@ static int path_set_acl(
                    "%s %s ACL %s on %s",
                    type == ACL_TYPE_ACCESS ? "access" : "default",
                    strna(t), pretty);
+
+        if (acl_has_negative_permissions(dup) > 0) {
+                _cleanup_free_ char *escaped = cescape(pretty);
+
+                log_struct(LOG_WARNING,
+                           LOG_MESSAGE("Unsupported negative permissions in %s ACL %s on '%s'.",
+                                       type == ACL_TYPE_ACCESS ? "access" : "default", strna(t), strna(escaped)),
+                           LOG_MESSAGE_ID(SD_MESSAGE_NEGATIVE_PERMISSIONS_STR));
+        }
 
         if (!arg_dry_run &&
             (r = RET_NERRNO(sym_acl_set_file(path, type, dup))) < 0) {
@@ -2233,6 +2253,8 @@ static int truncate_file(
 static int copy_files(Context *c, Item *i) {
         _cleanup_close_ int dfd = -EBADF, fd = -EBADF;
         _cleanup_free_ char *bn = NULL;
+        uid_t uid = i->uid_set ? i->uid : UID_INVALID;
+        gid_t gid = i->gid_set ? i->gid : GID_INVALID;
         struct stat st, a;
         int r;
 
@@ -2250,10 +2272,21 @@ static int copy_files(Context *c, Item *i) {
         if (dfd < 0)
                 return dfd;
 
+        /* Without CAP_CHOWN we can't keep the source's ownership, so make the copy ours. */
+        r = have_effective_cap(CAP_CHOWN);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to check if we have enough privileges: %m");
+        if (r == 0) {
+                if (!uid_is_valid(uid))
+                        uid = getuid();
+                if (!gid_is_valid(gid))
+                        gid = getgid();
+        }
+
         r = copy_tree_at(AT_FDCWD, i->argument,
                          dfd, bn,
-                         i->uid_set ? i->uid : UID_INVALID,
-                         i->gid_set ? i->gid : GID_INVALID,
+                         uid,
+                         gid,
                          ((i->append_or_force) ? COPY_MERGE : COPY_MERGE_EMPTY) | COPY_MAC_CREATE | COPY_HARDLINKS,
                          /* denylist= */ NULL, /* subvolumes= */ NULL);
 
